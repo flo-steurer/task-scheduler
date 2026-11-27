@@ -11,7 +11,8 @@ todoist:
   exclude_projects: []
   require_labels: []            # e.g. ["autoschedule"] to opt in per task
   exclude_labels: [no-autoschedule]
-  include_undated: true         # also schedule tasks without due date/deadline
+  include_undated: false        # also schedule tasks without due date/deadline
+  max_days_until_due: 14        # skip tasks due (or with deadline) further ahead; null = no limit
   include_subtasks: true
   only_assigned_to_me: true
   write_back: none              # none | label  (label = add "scheduled" label to planned tasks)

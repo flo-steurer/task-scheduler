@@ -62,6 +62,15 @@ Todoist has two separate fields, and the scheduler treats them differently:
 * A due date **with a time** (e.g. "Thu 15:30") is placed exactly at that time when
   `respect_due_times: true`.
 
+Which tasks get scheduled at all:
+
+* Tasks with **neither a due date nor a deadline** are skipped (`include_undated: false`).
+* Tasks due **more than 14 days ahead** are skipped (`max_days_until_due: 14`). The earlier of due
+  date and deadline counts, so a task due next month with a deadline on Friday is scheduled.
+  Once the date moves into the window, the task is planned automatically. If you push a task's
+  due date out of the window, its blocks are removed.
+* Overdue tasks are always scheduled.
+
 Neither field is ever modified by the scheduler. The time you will actually work on a task is the
 calendar block.
 
@@ -225,6 +234,8 @@ The most important settings:
 | `scheduling.deleted_event_policy` | `skip_day` | `reschedule`, `skip_day`, or `unschedule` (until the task changes). |
 | `calendar.busy_calendars` | all | Which calendars block time. `ignore_calendars` excludes some. |
 | `calendar.target_calendar` | `Todoist Schedule` | Calendar owned by the scheduler. Don't put important events there. |
+| `todoist.include_undated` | `false` | Also schedule tasks without due date and deadline. |
+| `todoist.max_days_until_due` | 14 | Skip tasks due further ahead than this. `null` = no limit. |
 | `todoist.require_labels` / `exclude_labels` / `include_projects` | – | Choose which tasks get scheduled. |
 | `todoist.write_back` | `none` | `label` adds the `scheduled` label to tasks that have a block. |
 

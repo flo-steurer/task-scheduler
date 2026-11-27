@@ -107,7 +107,10 @@ class TodoistConfig(_Model):
     exclude_projects: list[str] = Field(default_factory=list)
     require_labels: list[str] = Field(default_factory=list)  # task must have one of these
     exclude_labels: list[str] = Field(default_factory=lambda: ["no-autoschedule"])
-    include_undated: bool = True  # schedule tasks without due date / deadline
+    include_undated: bool = False  # schedule tasks without due date / deadline
+    # Skip tasks whose due date (or deadline, whichever is earlier) is more than this many days
+    # ahead; they become eligible once they move into the window. None = no limit.
+    max_days_until_due: int | None = Field(14, ge=0)
     include_subtasks: bool = True
     only_assigned_to_me: bool = True
     write_back: WriteBackMode = WriteBackMode.NONE

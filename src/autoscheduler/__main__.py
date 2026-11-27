@@ -26,8 +26,12 @@ def _setup_logging(level: str) -> None:
         level=getattr(logging, level.upper(), logging.INFO),
         format="%(asctime)s %(levelname)-7s %(name)s: %(message)s",
     )
-    for noisy in ("httpx", "httpcore", "caldav", "niquests", "urllib3"):
+    for noisy in ("httpx", "httpcore", "niquests", "urllib3"):
         logging.getLogger(noisy).setLevel(logging.WARNING)
+    # caldav warns whenever it auto-repairs slightly malformed iCalendar data from other apps;
+    # "quic" logs every idle HTTP/3 connection the server closes. Both are harmless noise.
+    for chatty in ("caldav", "quic", "qh3"):
+        logging.getLogger(chatty).setLevel(logging.ERROR)
 
 
 def _require_credentials(settings: Settings) -> None:

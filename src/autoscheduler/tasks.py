@@ -44,6 +44,7 @@ def check_eligibility(
     settings: Settings,
     project_names: dict[str, str],
     user_id: str | None,
+    today: date | None = None,
 ) -> Eligibility:
     cfg = settings.todoist
     if not task.is_open:
@@ -62,6 +63,10 @@ def check_eligibility(
         return Eligibility(False, "subtask")
     if not cfg.include_undated and not task.due_date and not task.deadline:
         return Eligibility(False, "undated")
+    if cfg.max_days_until_due is not None and today is not None:
+        dates = [d for d in (task.due_date, task.deadline) if d is not None]
+        if dates and (min(dates) - today).days > cfg.max_days_until_due:
+            return Eligibility(False, "due too far ahead")
     if (
         cfg.only_assigned_to_me
         and task.responsible_uid

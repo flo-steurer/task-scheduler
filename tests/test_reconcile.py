@@ -35,6 +35,8 @@ def env():
     settings = Settings.model_validate(
         {
             "timezone": "Europe/Vienna",
+            # Most tests use undated tasks for brevity.
+            "todoist": {"include_undated": True, "max_days_until_due": None},
             "scheduling": {
                 "working_hours": {d: ["09:00-17:00"] for d in ["mon", "tue", "wed", "thu", "fri"]},
                 "breaks": ["12:00-13:00"],
@@ -295,3 +297,36 @@ def test_reserved_blocks_are_not_recycled_for_other_chunks(env):
     assert len(set(after.values())) == len(after)  # no two blocks at the same time
     kept = [uid for uid in before if before[uid] == after.get(uid)]
     assert kept, "stable replanning should keep at least one existing chunk unchanged"
+
+
+def test_undated_and_far_future_tasks_are_skipped(env):
+    settings, db, todoist, cal, clock, rec = env
+    settings.todoist.include_undated = False
+    settings.todoist.max_days_until_due = 14
+    today = local(0, 8).astimezone(VIE).date()
+    todoist.put(task("undated", 30))
+    todoist.put(task("soon", 30, due_date=today + timedelta(days=3)))
+    todoist.put(task("edge", 30, due_date=today + timedelta(days=14)))
+    todoist.put(task("far", 30, due_date=today + timedelta(days=15)))
+    todoist.put(task("far-due-near-deadline", 30, due_date=today + timedelta(days=30),
+                     deadline=today + timedelta(days=5)))
+    todoist.put(task("overdue", 30, due_date=today - timedelta(days=2)))
+    rec.run_cycle()
+    scheduled = {e.task_id for e in cal.events.values()}
+    assert scheduled == {"soon", "edge", "far-due-near-deadline", "overdue"}
+
+
+def test_task_moved_far_ahead_loses_its_block_and_returns_later(env):
+    settings, db, todoist, cal, clock, rec = env
+    settings.todoist.max_days_until_due = 14
+    today = local(0, 8).astimezone(VIE).date()
+    t = todoist.put(task("A", 30, due_date=today + timedelta(days=1)))
+    rec.run_cycle()
+    assert len(cal.by_task("A")) == 1
+    todoist.put(TodoistTask(**{**{k: getattr(t, k) for k in TodoistTask.__slots__},
+                               "due_date": today + timedelta(days=20)}))
+    rec.run_cycle()
+    assert cal.by_task("A") == []
+    clock.now += timedelta(days=6)  # due date is now 14 days away
+    rec.run_cycle()
+    assert len(cal.by_task("A")) == 1

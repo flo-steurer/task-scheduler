@@ -358,7 +358,7 @@ class Reconciler:
         out: list[PlannableTask] = []
         estimates: dict[str, Estimate] = {}
         for task in self.db.all_tasks(open_only=True):
-            if not check_eligibility(task, self.settings, projects, user_id).eligible:
+            if not check_eligibility(task, self.settings, projects, user_id, today).eligible:
                 continue
             suspended, skip_dates = self.db.task_state(task.id)
             if suspended:

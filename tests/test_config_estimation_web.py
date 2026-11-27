@@ -63,7 +63,14 @@ def test_estimator_chain(title, labels, duration, expected, source):
 
 
 def _service(api_key: str = "") -> SchedulerService:
-    settings = Settings.model_validate({"server": {"api_key": api_key}})
+    settings = Settings.model_validate(
+        {
+            "server": {"api_key": api_key},
+            "todoist": {"include_undated": True},
+            # Real clock: avoid a split when the test runs shortly before end of work.
+            "scheduling": {"allow_splitting": False},
+        }
+    )
     db = Database(":memory:")
     todoist, cal = FakeTodoist(), FakeCalendar()
     todoist.put(TodoistTask(id="A", content="Task A", duration_minutes=30))
