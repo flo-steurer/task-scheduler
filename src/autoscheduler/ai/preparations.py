@@ -68,7 +68,7 @@ def _render(entry: dict[str, Any]) -> str | None:
         return ""
     lines = ["Prep (AI):", f"→ {first}"]
     if items:
-        lines.append(f"• Have ready: {', '.join(items)}")
+        lines.append(f"🧰 {', '.join(items)}")
     if tip:
         lines.append(f"💡 {tip}")
     return "\n".join(lines)

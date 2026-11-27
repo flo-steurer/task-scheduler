@@ -72,7 +72,7 @@ def test_eligibility_batch_and_cache():
          "planned_minutes": 60},
     ]}
     assert service.prepare(first) == (
-        "Prep (AI):\n→ Öffne das aktuelle Übungsblatt.\n• Have ready: Formelsammlung\n"
+        "Prep (AI):\n→ Öffne das aktuelle Übungsblatt.\n🧰 Formelsammlung\n"
         "💡 Markiere zuerst die gegebenen Werte."
     )
 
