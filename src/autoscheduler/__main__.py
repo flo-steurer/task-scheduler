@@ -122,7 +122,7 @@ def cmd_run(settings: Settings, db: Database, args: argparse.Namespace, dry: boo
 
 def cmd_check(settings: Settings, db: Database, args: argparse.Namespace) -> int:
     from .calendar import CalDAVGateway
-    from .todoist import TodoistClient
+    from .todoist import KV_OAUTH_CONNECTED_AT, TodoistClient
 
     ok = True
     print(f"autoscheduler {__version__} – timezone {settings.timezone}")
@@ -134,6 +134,16 @@ def cmd_check(settings: Settings, db: Database, args: argparse.Namespace) -> int
     except Exception as exc:
         ok = False
         print(f"✘ Todoist: {exc}")
+    if settings.todoist.webhooks_enabled:
+        connected_at = db.get_kv(KV_OAUTH_CONNECTED_AT)
+        oauth_status = f"completed at {connected_at}" if connected_at else "pending"
+        print(f"  Todoist webhook OAuth: {oauth_status}")
+        if settings.server.public_url:
+            print(f"  Webhook callback URL: {settings.server.public_url.rstrip('/')}/webhooks/todoist")
+        else:
+            print("  Webhook callback URL: set AUTOSCHEDULER_PUBLIC_URL or AUTOSCHEDULER_HOST")
+    else:
+        print("  Todoist webhooks are off (polling only)")
     gateway = CalDAVGateway(settings.calendar, settings.tz)
     try:
         names = gateway.list_calendars()

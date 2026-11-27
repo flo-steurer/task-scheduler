@@ -35,6 +35,7 @@ from sqlalchemy import (
     TypeDecorator,
     UniqueConstraint,
     create_engine,
+    delete,
     event,
     select,
 )
@@ -257,6 +258,15 @@ class Database:
     def set_kv(self, key: str, value: str) -> None:
         with self.session() as s:
             s.merge(KVRow(key=key, value=value))
+
+    def delete_kv_if_value(self, key: str, value: str) -> bool:
+        """Atomically remove a value if it still matches the caller's read."""
+        with self.session() as s:
+            return s.execute(
+                delete(KVRow)
+                .where(KVRow.key == key, KVRow.value == value)
+                .returning(KVRow.key)
+            ).scalar_one_or_none() is not None
 
     # ---- tasks --------------------------------------------------------------------
     def upsert_tasks(self, tasks: Iterable[TodoistTask]) -> None:

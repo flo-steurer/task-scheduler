@@ -10,15 +10,19 @@ import html
 import secrets
 from datetime import UTC, datetime
 
+import httpx
 from fastapi import Depends, FastAPI, Header, HTTPException, Query
 from fastapi.responses import HTMLResponse
 
 from .. import __version__
 from ..domain import ACTIVE_BLOCK_STATUSES
 from ..service import SchedulerService
+from .todoist import register_todoist_routes
 
 
-def create_app(service: SchedulerService) -> FastAPI:
+def create_app(
+    service: SchedulerService, *, oauth_transport: httpx.BaseTransport | None = None
+) -> FastAPI:
     app = FastAPI(title="autoscheduler", version=__version__, docs_url="/docs")
     settings = service.settings
     tz = settings.tz
@@ -33,6 +37,8 @@ def create_app(service: SchedulerService) -> FastAPI:
         given = x_api_key or key or ""
         if not secrets.compare_digest(given.encode(), expected.encode()):
             raise HTTPException(status_code=401, detail="invalid or missing API key")
+
+    register_todoist_routes(app, service, require_key, oauth_transport)
 
     @app.get("/healthz")
     def healthz() -> dict:
@@ -58,6 +64,9 @@ def create_app(service: SchedulerService) -> FastAPI:
             "last_counts": st.last_counts,
             "consecutive_failures": st.consecutive_failures,
             "next_run": st.next_run,
+            "last_webhook_at": st.last_webhook_at,
+            "webhooks_received": st.webhooks_received,
+            "last_trigger_reason": st.last_trigger_reason,
         }
 
     def _blocks(include_inactive: bool) -> list[dict]:
