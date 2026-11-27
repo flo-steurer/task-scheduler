@@ -135,7 +135,7 @@ and Traefik routes `https://$AUTOSCHEDULER_HOST` to port 8080 inside the contain
 | Variable | Default | Where to find it |
 |---|---|---|
 | `AUTOSCHEDULER_HOST` | (required) | The DNS name you pointed at the server. |
-| `TRAEFIK_NETWORK` | `traefik` | `docker inspect <traefik-container> --format '{{json .NetworkSettings.Networks}}'` |
+| `TRAEFIK_NETWORK` | `proxy` | `docker inspect <traefik-container> --format '{{json .NetworkSettings.Networks}}'` |
 | `TRAEFIK_ENTRYPOINT` | `websecure` | `entryPoints` in Traefik's static config (the HTTPS one, often `websecure` or `https`). |
 | `TRAEFIK_CERTRESOLVER` | `letsencrypt` | `certificatesResolvers` in Traefik's static config. |
 
