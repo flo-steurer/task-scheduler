@@ -81,6 +81,8 @@ calendar block.
 |---|---|
 | Add a task in Todoist | It is scheduled within one interval. |
 | Set a duration in Todoist, or add `(45m)` to the title | That duration is used. |
+| Write `rest 30m` (or `left 1h`, `noch 45 min`, `[rest 1,5 Std]`) in the title or description | Only that much is still planned, minus blocks you work from now on. Remove it to go back to the full estimate. |
+| Miss a block (it ends and you don't tick off the task) | The task is rescheduled. Half of the missed time counts as done, up to half of the estimate (`missed_block_credit`). |
 | Add the label `no-autoschedule` | The task is never scheduled, and its planned blocks are removed. |
 | Complete or delete the task | Its future blocks disappear. Past blocks stay as history. |
 | Drag a block in Calendar | The block is locked at the new time. |
@@ -354,6 +356,7 @@ The most important settings:
 | `scheduling.min/max_block_minutes`, `allow_splitting` | 15 / 120 / true | Chunking of long tasks. |
 | `scheduling.horizon_days` | 14 | How far ahead to plan. |
 | `scheduling.missed_grace_minutes` | 60 | After a block ends, how long you have to tick off the task before it is rescheduled. |
+| `scheduling.missed_block_credit`, `max_missed_credit_fraction` | 0.5, 0.5 | Share of a missed block counted as done, and the cap as a share of the estimate. `0` = reschedule the full duration. |
 | `scheduling.due_date_mode` | `soft_deadline` | See [Due date vs. deadline](#due-date-vs-deadline). |
 | `scheduling.manual_move_policy` | `lock` | `lock` = dragged blocks stay put. `ignore` = they may be moved again. |
 | `scheduling.deleted_event_policy` | `skip_day` | `reschedule`, `skip_day`, or `unschedule` (until the task changes). |
@@ -422,11 +425,7 @@ src/autoscheduler/
 
 * **Task preparation**: `ai.TaskPreparer` adds checklists and context to the event description.
 * **Task breakdown**: `ai.TaskBreakdown` proposes Todoist subtasks for large or vague tasks.
-* **Preference learning**: `ai.PreferenceLearner` turns manual moves into preferred hours per
-  label or project. A statistical baseline (`ManualMoveStatsLearner`) is included. The engine
-  accepts `hints` already.
 * Todoist webhooks as an instant trigger (needs an OAuth app and a public HTTPS URL).
-* Partial-progress tracking for split tasks. Today a missed block reschedules the full duration.
 
 ## Limitations
 

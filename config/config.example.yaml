@@ -74,6 +74,8 @@ scheduling:
   deleted_event_policy: skip_day  # reschedule | skip_day | unschedule
   keep_past_blocks: true
   missed_grace_minutes: 60     # ended blocks count as done this long before being 'missed'
+  missed_block_credit: 0.5     # share of a missed block assumed done (0 = reschedule everything)
+  max_missed_credit_fraction: 0.5   # cap for that credit, as a share of the estimate
   stable_replanning: true
   priority_weights: { 4: 40, 3: 25, 2: 10, 1: 0 }
   preference_strength_minutes: 180   # free time a preferred hour is worth (0 = ignore preferences)
