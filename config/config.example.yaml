@@ -112,3 +112,7 @@ ai:
   send_descriptions: true       # include the first 500 characters of task descriptions
   user_context: ""              # optional, e.g. "University student; commute by bike"
   max_tasks_per_cycle: 50
+  prepare_notes: true           # AI preparation note in events of longer upcoming tasks
+  prepare_min_minutes: 60
+  prepare_horizon_hours: 48
+  # prepare_model: sonnet       # default: same as model

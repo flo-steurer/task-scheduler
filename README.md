@@ -196,6 +196,24 @@ The CLI adds about 550 MB to the image. If you don't use AI, build without it:
 Calendar events are not. The CLI runs with all tools disabled and without the scheduler's other
 secrets in its environment.
 
+### AI preparation notes
+
+With AI enabled, tasks of an hour or more (`ai.prepare_min_minutes`) that are planned within the
+next 48 hours (`ai.prepare_horizon_hours`) get a short note in the calendar event, in the
+language of the task:
+
+```
+Prep (AI):
+→ Öffne das Übungsblatt und wähle die Aufgaben aus, die du in 90 Minuten schaffst.
+🧰 Übungsblatt, Skript und Formelsammlung, Taschenrechner
+💡 Rechne Zwischenergebnisse sauber mit, damit du Folgefehler schnell findest.
+```
+
+Notes are generated once per task version, in one batch per cycle (at most
+`ai.max_preparations_per_cycle`). Trivial tasks get no note. The data sent and the failure
+handling are the same as for estimates. Turn notes off with `ai.prepare_notes: false`; use
+`ai.prepare_model: sonnet` for richer notes.
+
 ### Learning from your behaviour
 
 The scheduler watches what you do with its blocks and adapts. Nothing needs to be set up; the
@@ -451,7 +469,6 @@ src/autoscheduler/
 
 ## Roadmap
 
-* **Task preparation**: `ai.TaskPreparer` adds checklists and context to the event description.
 * **Task breakdown**: `ai.TaskBreakdown` proposes Todoist subtasks for large or vague tasks.
 
 ## Limitations
