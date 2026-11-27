@@ -16,6 +16,7 @@ from math import ceil
 from . import engine
 from .ai import Extensions, FeedbackKind, build_extensions
 from .ai.estimates import AIEstimateService
+from .ai.preparations import AIPreparationService
 from .calendar.filters import ignore_reason
 from .config import DeletedEventPolicy, ManualMovePolicy, Settings, WriteBackMode
 from .db import BlockRow, Database, TaskEstimateRow
@@ -125,6 +126,7 @@ class Reconciler:
         clock: Callable[[], datetime] = lambda: datetime.now(UTC),
         feeds: BusySource | None = None,
         ai: AIEstimateService | None = None,
+        preparations: AIPreparationService | None = None,
     ) -> None:
         self.settings = settings
         self.db = db
@@ -138,6 +140,9 @@ class Reconciler:
         self.last_model: LearnedModel | None = None
         self.estimators = estimators or default_chain(settings.scheduling)
         self.ext = extensions or build_extensions(settings, self.estimators)
+        self.preparations = preparations if settings.ai.enabled and settings.ai.prepare_notes else None
+        if self.preparations is not None:
+            self.ext = Extensions(self.preparations, self.ext.breakdown)
         self.clock = clock
         self.tz = settings.tz
         self._target_ready = False
@@ -187,6 +192,10 @@ class Reconciler:
             {"task_id": u.task_id, "reason": u.reason, "scheduled_minutes": u.scheduled_minutes}
             for u in result.unscheduled
         ]
+        if self.preparations is not None:
+            report.warnings += self.preparations.refresh(
+                result.placements, estimates, self._projects, now
+            )
         self._apply(result.placements, estimates, now, report, dry)
         self._write_back(now, report, dry)
         report.plan.sort(key=lambda r: r["start"])

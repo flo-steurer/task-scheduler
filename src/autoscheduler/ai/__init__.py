@@ -1,14 +1,7 @@
 """Extension points for AI-powered features.
 
-Nothing in here calls an AI provider yet. The protocols define where future features plug in
-so they can be added without touching the reconciler or the engine:
-
-* :class:`TaskPreparer`      – enrich a block's calendar description (checklist, context,
-                               links) before the user starts working on the task.
-* :class:`TaskBreakdown`     – split a large/vague task into concrete subtasks.
-
-Implemented elsewhere: AI duration estimates (``ai.estimates``) and learning from behaviour
-(``autoscheduler.learning``).
+The preparer enriches calendar descriptions from cached notes when configured. The breakdown
+protocol remains available for future task decomposition.
 """
 
 from __future__ import annotations

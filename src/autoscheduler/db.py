@@ -10,6 +10,7 @@ Tables
 * ``feedback``    – user behaviour signals (manual moves, deletions, completions, misses)
                     kept for future preference learning / duration estimation
 * ``ai_estimates`` – cached AI duration/category per task version (one model call per change)
+* ``ai_preparations`` – cached calendar preparation text per task version
 * ``task_estimates`` – the estimate last used for each task (base + learned adjustment), so
                     completions can be compared with what was planned
 * ``task_progress`` – the latest reported remaining minutes and when they were first seen
@@ -137,6 +138,16 @@ class AIEstimateRow(Base):
     minutes: Mapped[int] = mapped_column(Integer)
     category: Mapped[str] = mapped_column(String)
     confidence: Mapped[float] = mapped_column(Float)
+    model: Mapped[str] = mapped_column(String)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime, default=utcnow)
+
+
+class AIPreparationRow(Base):
+    __tablename__ = "ai_preparations"
+
+    task_id: Mapped[str] = mapped_column(String, primary_key=True)
+    input_hash: Mapped[str] = mapped_column(String)
+    text: Mapped[str] = mapped_column(Text)
     model: Mapped[str] = mapped_column(String)
     created_at: Mapped[datetime] = mapped_column(UTCDateTime, default=utcnow)
 
@@ -464,6 +475,15 @@ class Database:
                     category=category, confidence=confidence, model=model, created_at=utcnow(),
                 )
             )
+
+    def ai_preparations(self) -> dict[str, AIPreparationRow]:
+        with self.session() as s:
+            return {row.task_id: row for row in s.scalars(select(AIPreparationRow))}
+
+    def save_ai_preparations(self, rows: Iterable[AIPreparationRow]) -> None:
+        with self.session() as s:
+            for row in rows:
+                s.merge(row)
 
     # ---- task estimates ---------------------------------------------------------------
     def task_estimates(self) -> dict[str, TaskEstimateRow]:
