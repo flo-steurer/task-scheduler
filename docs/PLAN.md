@@ -138,7 +138,8 @@ Package layout (`src/autoscheduler`):
 ## Milestones
 
 1. Scaffold, config, domain, DB, ports ✔
-2. Todoist client, CalDAV gateway, engine (parallel)
-3. Reconciler + service loop + API + CLI
-4. Docker, README, end-to-end tests with fakes
+2. Todoist client, CalDAV gateway, engine (parallel) ✔
+3. Reconciler + service loop + API + CLI ✔
+4. Docker, README, end-to-end tests with fakes ✔
+6. Next: first live run against a real account (dry run), tune defaults
 5. Later: webhooks trigger, AI estimator, preference learning, web UI

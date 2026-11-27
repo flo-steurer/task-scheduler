@@ -1,0 +1,18 @@
+services:
+  autoscheduler:
+    build: .
+    image: autoscheduler:latest
+    container_name: autoscheduler
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      TZ: ${TZ:-Europe/Vienna}
+    volumes:
+      - ./config:/config:ro
+      - autoscheduler-data:/data
+    ports:
+      # Bound to localhost only; put a reverse proxy in front if you need remote access.
+      - "127.0.0.1:8080:8080"
+
+volumes:
+  autoscheduler-data:

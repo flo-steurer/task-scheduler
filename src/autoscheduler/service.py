@@ -1,0 +1,179 @@
+"""Background service: runs scheduling cycles periodically, with locking and backoff."""
+
+from __future__ import annotations
+
+import logging
+import threading
+import traceback
+from collections.abc import Callable
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
+
+from .calendar import CalDAVGateway
+from .config import Settings
+from .db import Database
+from .ports import CalendarGateway, GatewayError, TaskSource
+from .reconcile import CycleReport, Reconciler
+from .todoist import TodoistClient
+
+log = logging.getLogger(__name__)
+
+MAX_BACKOFF = timedelta(minutes=30)
+
+
+def build_reconciler(settings: Settings, db: Database) -> Reconciler:
+    todoist: TaskSource = TodoistClient(
+        settings.todoist.api_token,
+        settings.tz,
+        base_url=settings.todoist.base_url,
+        timeout=settings.todoist.request_timeout_seconds,
+    )
+    calendar: CalendarGateway = CalDAVGateway(settings.calendar, settings.tz)
+    return Reconciler(settings, db, todoist, calendar)
+
+
+@dataclass
+class ServiceState:
+    running: bool = False
+    last_started: datetime | None = None
+    last_finished: datetime | None = None
+    last_status: str | None = None
+    last_error: str | None = None
+    last_counts: dict | None = None
+    consecutive_failures: int = 0
+    next_run: datetime | None = None
+
+
+class SchedulerService:
+    def __init__(
+        self,
+        settings: Settings,
+        db: Database,
+        reconciler_factory: Callable[[Settings, Database], Reconciler] = build_reconciler,
+    ) -> None:
+        self.settings = settings
+        self.db = db
+        self._factory = reconciler_factory
+        self._reconciler: Reconciler | None = None
+        self._lock = threading.Lock()
+        self._wake = threading.Event()
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+        self.state = ServiceState()
+
+    @property
+    def reconciler(self) -> Reconciler:
+        if self._reconciler is None:
+            self._reconciler = self._factory(self.settings, self.db)
+        return self._reconciler
+
+    # ------------------------------------------------------------------ cycles
+    def run_once(
+        self, *, trigger: str = "manual", dry_run: bool | None = None, force_full_sync: bool = False
+    ) -> CycleReport:
+        """Run one cycle synchronously. Raises on failure (after recording it)."""
+        dry = self.settings.sync.dry_run if dry_run is None else dry_run
+        with self._lock:
+            self.state.running = True
+            self.state.last_started = datetime.now(UTC)
+            run_id = self.db.start_run(trigger, dry)
+            try:
+                report = self.reconciler.run_cycle(dry_run=dry, force_full_sync=force_full_sync)
+            except Exception as exc:
+                self.state.last_status = "error"
+                self.state.last_error = f"{type(exc).__name__}: {exc}"
+                self.state.consecutive_failures += 1
+                self.db.finish_run(run_id, "error", {}, traceback.format_exc(limit=8))
+                # Drop the reconciler so connections are rebuilt on the next attempt.
+                self._close_reconciler()
+                raise
+            finally:
+                self.state.running = False
+                self.state.last_finished = datetime.now(UTC)
+            status = "ok" if not report.errors else "partial"
+            summary = report.to_dict()
+            self.db.finish_run(run_id, status, summary)
+            self.state.last_status = status
+            self.state.last_error = "; ".join(report.errors) or None
+            self.state.last_counts = summary["counts"]
+            self.state.consecutive_failures = 0
+            self._log_report(report)
+            return report
+
+    def _log_report(self, report: CycleReport) -> None:
+        counts = report.counts()
+        log.info(
+            "cycle done%s: %d eligible tasks, actions=%s, locked=%d, missed=%d, completed=%d, "
+            "unscheduled=%d, deadline misses=%d",
+            " (dry-run)" if report.dry_run else "",
+            report.eligible_tasks,
+            counts or "{}",
+            len(report.locked),
+            len(report.missed),
+            len(report.completed),
+            len(report.unscheduled),
+            len(report.deadline_misses),
+        )
+        for warning in report.warnings:
+            log.warning(warning)
+        for error in report.errors:
+            log.error(error)
+
+    # ------------------------------------------------------------------ loop
+    def start(self) -> None:
+        if self._thread and self._thread.is_alive():
+            return
+        self._stop.clear()
+        self._thread = threading.Thread(target=self._loop, name="scheduler-loop", daemon=True)
+        self._thread.start()
+
+    def stop(self, timeout: float = 30) -> None:
+        self._stop.set()
+        self._wake.set()
+        if self._thread:
+            self._thread.join(timeout)
+        self._close_reconciler()
+
+    def trigger(self) -> None:
+        """Ask the loop to run as soon as possible."""
+        self._wake.set()
+
+    def _delay(self) -> timedelta:
+        base = timedelta(minutes=self.settings.sync.interval_minutes)
+        if self.state.consecutive_failures:
+            backoff = base * (2 ** min(self.state.consecutive_failures - 1, 6))
+            return min(backoff, MAX_BACKOFF)
+        return base
+
+    def _loop(self) -> None:
+        log.info(
+            "scheduler loop started (interval %s min, dry_run=%s)",
+            self.settings.sync.interval_minutes,
+            self.settings.sync.dry_run,
+        )
+        while not self._stop.is_set():
+            try:
+                self.run_once(trigger="timer")
+            except GatewayError as exc:  # expected: network/auth problems → one log line
+                log.error(
+                    "scheduling cycle failed (attempt %d): %s",
+                    self.state.consecutive_failures,
+                    exc,
+                )
+            except Exception:
+                log.exception("scheduling cycle failed (attempt %d)", self.state.consecutive_failures)
+            delay = self._delay()
+            self.state.next_run = datetime.now(UTC) + delay
+            self._wake.wait(delay.total_seconds())
+            self._wake.clear()
+        log.info("scheduler loop stopped")
+
+    def _close_reconciler(self) -> None:
+        if self._reconciler is None:
+            return
+        for gateway in (self._reconciler.todoist, self._reconciler.calendar):
+            try:
+                gateway.close()
+            except Exception:  # pragma: no cover - best effort
+                log.debug("error closing gateway", exc_info=True)
+        self._reconciler = None

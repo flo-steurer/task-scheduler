@@ -1,0 +1,594 @@
+"""One scheduling cycle: Todoist → plan → iCloud Calendar.
+
+See docs/PLAN.md ("Scheduling cycle") for the step-by-step description.
+"""
+
+from __future__ import annotations
+
+import logging
+import uuid
+from collections import defaultdict
+from collections.abc import Callable
+from dataclasses import asdict, dataclass, field
+from datetime import UTC, date, datetime, time, timedelta
+
+from . import engine
+from .ai import Extensions, FeedbackKind, build_extensions
+from .config import DeletedEventPolicy, ManualMovePolicy, Settings, WriteBackMode
+from .db import BlockRow, Database
+from .domain import (
+    BlockStatus,
+    ExistingBlock,
+    Interval,
+    ManagedEvent,
+    PlannableTask,
+    TodoistTask,
+)
+from .estimation import Estimate, EstimatorChain, default_chain
+from .ports import CalendarGateway, ConflictError, GatewayError, TaskSource
+from .tasks import build_plannable, check_eligibility, make_draft, task_hash
+
+log = logging.getLogger(__name__)
+
+KV_SYNC_TOKEN = "todoist.sync_token"
+KV_LAST_FULL_SYNC = "todoist.last_full_sync"
+KV_USER_ID = "todoist.user_id"
+TOLERANCE = timedelta(seconds=59)
+
+
+def _same(a: Interval, b: Interval) -> bool:
+    return abs(a.start - b.start) <= TOLERANCE and abs(a.end - b.end) <= TOLERANCE
+
+
+def new_uid(task_id: str) -> str:
+    return f"as-{task_id}-{uuid.uuid4().hex[:12]}@autoscheduler"
+
+
+@dataclass
+class Action:
+    kind: str  # create | move | refresh | delete
+    task_id: str
+    title: str
+    start: datetime | None = None
+    end: datetime | None = None
+    uid: str | None = None
+    note: str = ""
+
+
+@dataclass
+class CycleReport:
+    started_at: datetime
+    dry_run: bool
+    full_sync: bool = False
+    tasks_changed: int = 0
+    eligible_tasks: int = 0
+    actions: list[Action] = field(default_factory=list)
+    locked: list[str] = field(default_factory=list)
+    user_deleted: list[str] = field(default_factory=list)
+    missed: list[str] = field(default_factory=list)
+    completed: list[str] = field(default_factory=list)
+    unscheduled: list[dict] = field(default_factory=list)
+    deadline_misses: dict[str, str] = field(default_factory=dict)
+    warnings: list[str] = field(default_factory=list)
+    errors: list[str] = field(default_factory=list)
+    plan: list[dict] = field(default_factory=list)
+
+    def counts(self) -> dict[str, int]:
+        c: dict[str, int] = defaultdict(int)
+        for a in self.actions:
+            c[a.kind] += 1
+        return dict(c)
+
+    def to_dict(self) -> dict:
+        d = asdict(self)
+        d["counts"] = self.counts()
+        return d
+
+
+class Reconciler:
+    def __init__(
+        self,
+        settings: Settings,
+        db: Database,
+        todoist: TaskSource,
+        calendar: CalendarGateway,
+        *,
+        estimators: EstimatorChain | None = None,
+        extensions: Extensions | None = None,
+        clock: Callable[[], datetime] = lambda: datetime.now(UTC),
+    ) -> None:
+        self.settings = settings
+        self.db = db
+        self.todoist = todoist
+        self.calendar = calendar
+        self.estimators = estimators or default_chain(settings.scheduling)
+        self.ext = extensions or build_extensions(settings, self.estimators)
+        self.clock = clock
+        self.tz = settings.tz
+        self._target_ready = False
+
+    # ------------------------------------------------------------------ entry point
+    def run_cycle(
+        self, *, dry_run: bool | None = None, force_full_sync: bool = False
+    ) -> CycleReport:
+        dry = self.settings.sync.dry_run if dry_run is None else dry_run
+        now = self.clock()
+        report = CycleReport(started_at=now, dry_run=dry)
+
+        if not self._target_ready:
+            self.calendar.ensure_target_calendar()
+            self._target_ready = True
+
+        self._sync_todoist(report, force_full_sync)
+
+        horizon_end = self._horizon_end(now)
+        window = Interval(now - timedelta(days=self.settings.sync.lookback_days), horizon_end)
+        extra_busy = self._inspect_managed_calendar(window, now, report, dry)
+        self._settle_blocks(now, report, dry)
+
+        sched = self.settings.scheduling
+        busy_window = Interval(
+            now - timedelta(minutes=sched.buffer_after_events_minutes),
+            horizon_end + timedelta(minutes=sched.buffer_before_events_minutes),
+        )
+        busy = self._busy_intervals(busy_window, extra_busy)
+        plannables, estimates = self._plannable_tasks(now, report)
+        fixed, existing = self._block_inputs(now, horizon_end)
+
+        result = engine.plan(
+            plannables,
+            busy,
+            existing,
+            self.settings.scheduling,
+            self.tz,
+            now,
+            fixed=fixed,
+            horizon_end=horizon_end,
+            hints=self._hints(),
+        )
+        report.warnings += result.warnings
+        report.deadline_misses = {k: v.isoformat() for k, v in result.deadline_misses.items()}
+        report.unscheduled = [
+            {"task_id": u.task_id, "reason": u.reason, "scheduled_minutes": u.scheduled_minutes}
+            for u in result.unscheduled
+        ]
+        self._apply(result.placements, estimates, now, report, dry)
+        self._write_back(now, report, dry)
+        report.plan.sort(key=lambda r: r["start"])
+        return report
+
+    # ------------------------------------------------------------------ helpers
+    def _horizon_end(self, now: datetime) -> datetime:
+        today = now.astimezone(self.tz).date()
+        end_day = today + timedelta(days=self.settings.scheduling.horizon_days + 1)
+        return datetime.combine(end_day, time(0), tzinfo=self.tz).astimezone(UTC)
+
+    def _hints(self) -> object | None:
+        if self.ext.learner is None:
+            return None
+        try:
+            return self.ext.learner.learn(self.db)
+        except Exception:  # learning is best-effort
+            log.exception("preference learner failed")
+            return None
+
+    # ------------------------------------------------------------------ step 1
+    def _sync_todoist(self, report: CycleReport, force_full: bool) -> None:
+        token = self.db.get_kv(KV_SYNC_TOKEN)
+        last_full_raw = self.db.get_kv(KV_LAST_FULL_SYNC)
+        interval = timedelta(hours=self.settings.todoist.full_sync_interval_hours)
+        if last_full_raw and self.clock() - datetime.fromisoformat(last_full_raw) > interval:
+            force_full = True
+        result = self.todoist.sync(None if force_full or not token else token)
+        report.full_sync = result.full_sync
+        report.tasks_changed = len(result.tasks)
+        if result.projects:
+            self.db.upsert_projects((p.id, p.name, p.is_deleted) for p in result.projects)
+        self.db.upsert_tasks(result.tasks)
+        if result.full_sync:
+            gone = self.db.mark_missing_tasks_deleted({t.id for t in result.tasks if t.is_open})
+            if gone:
+                log.info("tasks no longer in Todoist: %s", gone)
+            self.db.set_kv(KV_LAST_FULL_SYNC, self.clock().isoformat())
+        if result.user_id:
+            self.db.set_kv(KV_USER_ID, result.user_id)
+        self.db.set_kv(KV_SYNC_TOKEN, result.sync_token)
+
+    # ------------------------------------------------------------------ step 2
+    def _inspect_managed_calendar(
+        self, window: Interval, now: datetime, report: CycleReport, dry: bool
+    ) -> list[Interval]:
+        """Detect adopted, moved and deleted blocks. Returns foreign events in the target
+        calendar (events without our task id), which are treated as busy time."""
+        events = self.calendar.list_managed_events(window)
+        by_uid: dict[str, ManagedEvent] = {e.uid: e for e in events}
+        foreign = [e.interval for e in events if not e.task_id]
+
+        # Adopt events we created but no longer know about (e.g. after a DB reset).
+        for ev in events:
+            if not ev.task_id:
+                continue
+            row = self.db.block_by_uid(ev.uid)
+            if row is None:
+                log.info("adopting existing calendar block %s for task %s", ev.uid, ev.task_id)
+                self.db.add_block(
+                    BlockRow(
+                        task_id=ev.task_id,
+                        chunk_index=ev.chunk_index,
+                        uid=ev.uid,
+                        href=ev.href,
+                        etag=ev.etag,
+                        start=ev.interval.start,
+                        end=ev.interval.end,
+                        written_start=ev.interval.start,
+                        written_end=ev.interval.end,
+                        status=BlockStatus.PLANNED,
+                        content_hash=ev.content_hash,
+                    )
+                )
+            elif row.status == BlockStatus.REMOVED and ev.interval.start > now and not dry:
+                # A delete that did not go through earlier – clean it up now.
+                self._delete_event(row, report, reason="stale removed block")
+
+        for block in self.db.active_blocks():
+            ev = by_uid.get(block.uid)
+            if ev is None and block.href:
+                try:
+                    ev = self.calendar.get_managed_event(block.href)
+                except GatewayError as exc:
+                    report.warnings.append(f"could not verify block {block.uid}: {exc}")
+                    continue
+            if ev is None:
+                self._handle_user_deleted(block, now, report)
+                continue
+            updates: dict = {"etag": ev.etag, "href": ev.href}
+            if not _same(ev.interval, block.written_interval):
+                updates.update(start=ev.interval.start, end=ev.interval.end)
+                if not _same(ev.interval, block.interval) or block.status != BlockStatus.LOCKED:
+                    self.db.add_feedback(
+                        FeedbackKind.MANUAL_MOVE,
+                        block.task_id,
+                        block.id,
+                        from_start=block.written_start.isoformat(),
+                        from_end=block.written_end.isoformat(),
+                        to_start=ev.interval.start.isoformat(),
+                        to_end=ev.interval.end.isoformat(),
+                    )
+                if self.settings.scheduling.manual_move_policy is ManualMovePolicy.LOCK:
+                    if block.status != BlockStatus.LOCKED:
+                        report.locked.append(block.task_id)
+                    updates["status"] = BlockStatus.LOCKED
+                else:
+                    # Accept the new time as ours; the scheduler may move it again.
+                    updates.update(written_start=ev.interval.start, written_end=ev.interval.end)
+            self.db.update_block(block.id, **updates)
+        return foreign
+
+    def _handle_user_deleted(self, block: BlockRow, now: datetime, report: CycleReport) -> None:
+        self.db.update_block(block.id, status=BlockStatus.USER_DELETED)
+        if block.end <= now:
+            return  # user cleaned up history – no policy applies
+        report.user_deleted.append(block.task_id)
+        self.db.add_feedback(
+            FeedbackKind.USER_DELETED,
+            block.task_id,
+            block.id,
+            start=block.start.isoformat(),
+            end=block.end.isoformat(),
+        )
+        policy = self.settings.scheduling.deleted_event_policy
+        task = self.db.get_task(block.task_id)
+        if task is None:
+            return
+        if policy is DeletedEventPolicy.SKIP_DAY:
+            _, skip = self.db.task_state(task.id)
+            skip.append(block.start.astimezone(self.tz).date().isoformat())
+            self.db.set_task_state(task.id, skip_dates=skip)
+        elif policy is DeletedEventPolicy.UNSCHEDULE:
+            self.db.set_task_state(task.id, suspended_hash=self._task_hash(task))
+
+    # ------------------------------------------------------------------ step 3
+    def _settle_blocks(self, now: datetime, report: CycleReport, dry: bool) -> None:
+        """Handle blocks of closed tasks and blocks that already ended."""
+        completed_tasks: set[str] = set()
+        grace = timedelta(minutes=self.settings.scheduling.missed_grace_minutes)
+        for block in self.db.active_blocks():
+            task = self.db.get_task(block.task_id)
+            closed = task is None or not task.is_open
+            if closed:
+                if block.start > now:
+                    if not dry:
+                        self._delete_event(block, report, reason="task closed")
+                else:
+                    self.db.update_block(block.id, status=BlockStatus.DONE)
+                if task is not None and task.checked and task.id not in completed_tasks:
+                    completed_tasks.add(task.id)
+                    report.completed.append(task.id)
+                    self.db.add_feedback(
+                        FeedbackKind.COMPLETED,
+                        task.id,
+                        block.id,
+                        completed_at=task.completed_at.isoformat() if task.completed_at else None,
+                        block_start=block.start.isoformat(),
+                    )
+            elif block.end + grace <= now:
+                assert task is not None
+                status = BlockStatus.MISSED
+                local_day = block.start.astimezone(self.tz).date()
+                if task.due_is_recurring and task.due_date and task.due_date > local_day:
+                    status = BlockStatus.DONE  # recurring task advanced → occurrence done
+                else:
+                    report.missed.append(task.id)
+                    self.db.add_feedback(
+                        FeedbackKind.MISSED, task.id, block.id, start=block.start.isoformat()
+                    )
+                self.db.update_block(block.id, status=status)
+                if not self.settings.scheduling.keep_past_blocks and not dry:
+                    self._delete_event(block, report, reason="past block", status=status)
+
+    # ------------------------------------------------------------------ step 4
+    def _busy_intervals(self, window: Interval, extra: list[Interval]) -> list[Interval]:
+        cal = self.settings.calendar
+        busy = list(extra)
+        for ev in self.calendar.list_busy_events(window):
+            if ev.all_day and not cal.all_day_events_block:
+                continue
+            if ev.transparent and not cal.transparent_events_block:
+                continue
+            if ev.tentative and not cal.tentative_events_block:
+                continue
+            busy.append(ev.interval)
+        return busy
+
+    def _task_hash(self, task: TodoistTask) -> str:
+        return task_hash(task, ignore_labels={self.settings.todoist.scheduled_label})
+
+    def _plannable_tasks(
+        self, now: datetime, report: CycleReport
+    ) -> tuple[list[PlannableTask], dict[str, Estimate]]:
+        projects = self.db.project_names()
+        user_id = self.db.get_kv(KV_USER_ID)
+        today = now.astimezone(self.tz).date()
+        committed: dict[str, int] = defaultdict(int)
+        for block in self.db.active_blocks():
+            # Locked, ongoing and just-ended (within grace period) blocks cover work time.
+            if block.status == BlockStatus.LOCKED or block.start <= now:
+                committed[block.task_id] += block.interval.minutes
+
+        out: list[PlannableTask] = []
+        estimates: dict[str, Estimate] = {}
+        for task in self.db.all_tasks(open_only=True):
+            if not check_eligibility(task, self.settings, projects, user_id).eligible:
+                continue
+            suspended, skip_dates = self.db.task_state(task.id)
+            if suspended:
+                if suspended == self._task_hash(task):
+                    continue
+                self.db.set_task_state(task.id, suspended_hash=None)  # task changed → resume
+            estimate = self.estimators.estimate(task)
+            estimates[task.id] = estimate
+            remaining = estimate.minutes - committed.get(task.id, 0)
+            if remaining <= 0:
+                continue
+            blocked = {d for d in (date.fromisoformat(x) for x in skip_dates) if d >= today}
+            if len(blocked) != len(skip_dates):
+                self.db.set_task_state(task.id, skip_dates=[d.isoformat() for d in blocked])
+            out.append(build_plannable(task, estimate, remaining, self.settings, now, blocked))
+        report.eligible_tasks = len(out)
+        return out, estimates
+
+    def _block_inputs(
+        self, now: datetime, horizon_end: datetime
+    ) -> tuple[list[Interval], list[ExistingBlock]]:
+        fixed: list[Interval] = []
+        existing: list[ExistingBlock] = []
+        for block in self.db.active_blocks():
+            if block.end <= now or block.start >= horizon_end:
+                continue
+            if block.status == BlockStatus.LOCKED or block.start <= now:
+                fixed.append(block.interval)
+            else:
+                existing.append(
+                    ExistingBlock(block.id, block.task_id, block.chunk_index, block.interval, False)
+                )
+        return fixed, existing
+
+    # ------------------------------------------------------------------ step 5
+    def _apply(
+        self,
+        placements: list,
+        estimates: dict[str, Estimate],
+        now: datetime,
+        report: CycleReport,
+        dry: bool,
+    ) -> None:
+        projects = self.db.project_names()
+        by_task: dict[str, list] = defaultdict(list)
+        for p in placements:
+            by_task[p.task_id].append(p)
+
+        movable: dict[str, list[BlockRow]] = defaultdict(list)  # future planned blocks
+        pinned: dict[str, list[BlockRow]] = defaultdict(list)  # locked / ongoing blocks
+        for block in self.db.active_blocks():
+            if block.end <= now:
+                continue
+            if block.status == BlockStatus.PLANNED and block.start > now:
+                movable[block.task_id].append(block)
+            else:
+                pinned[block.task_id].append(block)
+
+        for task_id in sorted(set(by_task) | set(movable) | set(pinned)):
+            task = self.db.get_task(task_id)
+            wanted = sorted(by_task.get(task_id, []), key=lambda p: p.interval.start)
+            pool = {b.id: b for b in movable.get(task_id, [])}
+            reserved = {p.reused_block_id for p in wanted if p.reused_block_id in pool}
+            # Chronological numbering over everything that will exist for this task.
+            slots: list[tuple[datetime, object]] = [(b.start, b) for b in pinned.get(task_id, [])]
+            slots += [(p.interval.start, p) for p in wanted]
+            slots.sort(key=lambda x: x[0])
+            count = len(slots)
+            for index, (_, item) in enumerate(slots):
+                if task is None or not task.is_open:
+                    break
+                report.plan.append(self._plan_row(task, item, index, count))
+                if isinstance(item, BlockRow):  # pinned: refresh text only
+                    self._ensure_event(
+                        task, item, item.interval, index, count, projects, estimates, report, dry
+                    )
+                    continue
+                block = pool.pop(item.reused_block_id, None) if item.reused_block_id else None
+                spare = [k for k in pool if k not in reserved]
+                if block is None and spare:
+                    # Prefer recycling an unreserved block of the same task over delete+create.
+                    block = pool.pop(min(spare, key=lambda k: pool[k].start))
+                if block is None:
+                    self._create_event(
+                        task, item.interval, index, count, projects, estimates, report, dry
+                    )
+                else:
+                    self._ensure_event(
+                        task, block, item.interval, index, count, projects, estimates, report, dry
+                    )
+            for block in pool.values():  # obsolete blocks
+                if not dry:
+                    self._delete_event(block, report, reason="no longer planned")
+                else:
+                    report.actions.append(
+                        Action("delete", task_id, task.content if task else "?", block.start,
+                               block.end, block.uid, "no longer planned")
+                    )
+
+    def _draft(self, task, uid, interval, index, count, projects, estimates):
+        extra = None
+        try:
+            extra = self.ext.preparer.prepare(task)
+        except Exception:
+            log.exception("task preparer failed for %s", task.id)
+        return make_draft(
+            uid=uid,
+            task=task,
+            interval=interval,
+            chunk_index=index,
+            chunk_count=count,
+            project_name=projects.get(task.project_id or ""),
+            estimate=estimates.get(task.id),
+            extra=extra,
+        )
+
+    def _create_event(self, task, interval, index, count, projects, estimates, report, dry):
+        uid = new_uid(task.id)
+        draft = self._draft(task, uid, interval, index, count, projects, estimates)
+        report.actions.append(
+            Action("create", task.id, task.content, interval.start, interval.end, uid)
+        )
+        if dry:
+            return
+        try:
+            ev = self.calendar.create_event(draft)
+        except GatewayError as exc:
+            report.errors.append(f"create failed for task {task.id}: {exc}")
+            return
+        self.db.add_block(
+            BlockRow(
+                task_id=task.id,
+                chunk_index=index,
+                uid=uid,
+                href=ev.href,
+                etag=ev.etag,
+                start=interval.start,
+                end=interval.end,
+                written_start=interval.start,
+                written_end=interval.end,
+                status=BlockStatus.PLANNED,
+                content_hash=draft.content_hash,
+            )
+        )
+
+    def _ensure_event(
+        self, task, block: BlockRow, interval, index, count, projects, estimates, report, dry
+    ):
+        draft = self._draft(task, block.uid, interval, index, count, projects, estimates)
+        moved = not _same(interval, block.interval)
+        if not moved and draft.content_hash == block.content_hash:
+            return
+        kind = "move" if moved else "refresh"
+        report.actions.append(Action(kind, task.id, task.content, interval.start, interval.end, block.uid))
+        if dry:
+            return
+        if not block.href:
+            report.errors.append(f"block {block.uid} has no href; cannot update")
+            return
+        try:
+            ev = self.calendar.update_event(block.href, draft, block.etag)
+        except ConflictError:
+            report.warnings.append(f"block {block.uid} changed concurrently; will retry")
+            return
+        except GatewayError as exc:
+            report.errors.append(f"update failed for task {task.id}: {exc}")
+            return
+        self.db.update_block(
+            block.id,
+            href=ev.href,
+            etag=ev.etag,
+            start=interval.start,
+            end=interval.end,
+            written_start=interval.start,
+            written_end=interval.end,
+            chunk_index=index,
+            content_hash=draft.content_hash,
+        )
+
+    def _delete_event(
+        self, block: BlockRow, report: CycleReport, *, reason: str, status: str = BlockStatus.REMOVED
+    ) -> None:
+        report.actions.append(
+            Action("delete", block.task_id, "", block.start, block.end, block.uid, reason)
+        )
+        if block.href:
+            try:
+                self.calendar.delete_event(block.href, None)
+            except GatewayError as exc:
+                report.errors.append(f"delete failed for {block.uid}: {exc}")
+                return
+        self.db.update_block(block.id, status=status)
+
+    # ------------------------------------------------------------------ step 6
+    def _write_back(self, now: datetime, report: CycleReport, dry: bool) -> None:
+        cfg = self.settings.todoist
+        if cfg.write_back is not WriteBackMode.LABEL or dry:
+            return
+        label = cfg.scheduled_label
+        scheduled = {b.task_id for b in self.db.active_blocks() if b.end > now}
+        for task in self.db.all_tasks(open_only=True):
+            has = label in task.labels
+            want = task.id in scheduled
+            if has == want:
+                continue
+            labels = [l for l in task.labels if l != label] + ([label] if want else [])
+            try:
+                self.todoist.set_labels(task.id, labels)
+                task.labels = labels
+                self.db.upsert_tasks([task])
+            except GatewayError as exc:
+                report.errors.append(f"label write-back failed for {task.id}: {exc}")
+
+    # ------------------------------------------------------------------ views
+    def _plan_row(self, task: TodoistTask, item: object, index: int, count: int) -> dict:
+        if isinstance(item, BlockRow):
+            interval, status = item.interval, item.status
+            if status == BlockStatus.PLANNED:
+                status = "ongoing"
+        else:
+            interval = item.interval  # type: ignore[attr-defined]
+            status = "kept" if item.reused_block_id else "planned"  # type: ignore[attr-defined]
+        return {
+            "task_id": task.id,
+            "title": task.content,
+            "chunk": f"{index + 1}/{count}",
+            "start": interval.start.astimezone(self.tz).isoformat(),
+            "end": interval.end.astimezone(self.tz).isoformat(),
+            "minutes": interval.minutes,
+            "status": str(status),
+            "priority": task.priority,
+            "deadline": task.deadline.isoformat() if task.deadline else None,
+        }

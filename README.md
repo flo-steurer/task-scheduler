@@ -1,1 +1,258 @@
-# autoscheduler (README follows)
+# autoscheduler
+
+A self-hosted, headless **auto-scheduler for Todoist and Apple Calendar (iCloud)**.
+
+It continuously plans your open Todoist tasks into free time in your iCloud calendar, much like
+Motion/Reclaim/Synora, but without a separate app. You keep working in the tools you already use:
+
+* **Todoist** – capture tasks, set priority, due date, *deadline* and duration (or a hint like `(45m)`).
+* **Apple Calendar** – see your tasks as time blocks in a dedicated calendar, *Todoist Schedule*.
+  Drag a block to pin it, or delete it to skip it.
+
+```
+Todoist ──(Sync API v1)──► autoscheduler ──(CalDAV)──► iCloud "Todoist Schedule" calendar
+                                ▲                         │
+                                └──── busy time ◄─────────┘ all your other calendars
+```
+
+## Features (MVP)
+
+| | |
+|---|---|
+| Todoist API v1 | Incremental sync (`/api/v1/sync`). Picks up new, changed, completed and deleted tasks within one interval. |
+| iCloud CalDAV | Reads all your calendars (recurring events expanded locally) and writes blocks to its own calendar. |
+| Smart placement | Orders tasks by priority, hard deadline and soft due date, then places each one in the earliest free slot. |
+| Your rules | Working hours per weekday, breaks, buffers around meetings, gaps between tasks, daily/weekday capacity, minimum/maximum block length, splitting of long tasks, lead time, granularity. |
+| Re-planning | A new meeting that overlaps a block moves the block. Missed blocks are rescheduled. Replanning is stable: valid blocks are not reshuffled. |
+| Manual control | A block you drag is **locked** and never moved again. A block you delete causes that task to skip that day (configurable). |
+| No duplicates | Blocks are updated in place. Calendar events carry `X-AUTOSCHEDULER-*` properties, so a lost database is re-adopted instead of duplicated. |
+| Deadlines ≠ scheduled time | The scheduler **never** changes a Todoist due date or deadline. Scheduled times live only in the calendar. |
+| Durations | Todoist `duration`, or a title hint (`(30m)`, `[1.5h]`, `~2h`), or a per-label default, or the global default. |
+| Ops | Docker image, HTTP API (`/healthz`, `/status`, `/plan`, `/preview`, `/run`, `/runs`), dry-run mode, run history in SQLite. |
+| Future-ready | Extension points for AI duration estimation, task preparation, task breakdown and preference learning (see `src/autoscheduler/ai`). |
+
+## How scheduling works
+
+Each cycle (default: every 5 minutes):
+
+1. **Sync Todoist** incrementally. A full resync runs once a day as a safety net.
+2. **Inspect the schedule calendar.** The scheduler compares each block with the time it last
+   wrote. A block at a different time was moved by you and is locked. A missing block was deleted
+   by you. A block that has ended while its task is still open is marked *missed*. Blocks of
+   completed or deleted tasks are removed if they are in the future, or kept as history if past.
+3. **Collect busy time** from your other calendars, plus buffers, plus locked or ongoing blocks.
+4. **Plan.** Fixed-time tasks come first (a due date *with a time* means "do it then"). Then tasks
+   are ordered by score: priority weight + hard-deadline urgency + soft due-date urgency. Each
+   task goes into the earliest slot that respects working hours, breaks, capacity and gaps. Long
+   tasks are split into chunks. Existing blocks that are still valid are kept. If keeping a
+   block would make a more important task miss its deadline, the block is moved.
+5. **Apply the diff** to the calendar: create, move, refresh text, or delete.
+
+### Due date vs. deadline
+
+Todoist has two separate fields, and the scheduler treats them differently:
+
+* **Deadline** (Todoist's *Deadline* field) is a hard limit. The task should be finished by the
+  end of that day. If it cannot fit, it is still scheduled as early as possible and reported as
+  *deadline at risk*.
+* **Due date** is your intended date. How it is used depends on `due_date_mode`:
+  * `soft_deadline` (default): an urgency signal. Tasks due today or overdue come first.
+  * `start_date`: the task is not scheduled before its due date (a "do date").
+  * `ignore`: the due date is not used.
+* A due date **with a time** (e.g. "Thu 15:30") is placed exactly at that time when
+  `respect_due_times: true`.
+
+Neither field is ever modified by the scheduler. The time you will actually work on a task is the
+calendar block.
+
+### Controlling it from Todoist and Calendar
+
+| You do… | Effect |
+|---|---|
+| Add a task in Todoist | It is scheduled within one interval. |
+| Set a duration in Todoist, or add `(45m)` to the title | That duration is used. |
+| Add the label `no-autoschedule` | The task is never scheduled, and its planned blocks are removed. |
+| Complete or delete the task | Its future blocks disappear. Past blocks stay as history. |
+| Drag a block in Calendar | The block is locked at the new time. |
+| Delete a block in Calendar | Default: the task is rescheduled on another day (`deleted_event_policy`). |
+| Create your own event in the *Todoist Schedule* calendar | It is treated as busy time. |
+
+## Installation
+
+### Prerequisites
+
+1. **Todoist API token**: Todoist → Settings → Integrations → Developer → *API token*.
+2. **iCloud app-specific password**: <https://account.apple.com> → *Sign-In and Security* →
+   *App-Specific Passwords*. This requires two-factor authentication. Use your Apple ID email as
+   the username. Your normal Apple ID password will **not** work.
+3. A server with Docker and Docker Compose (e.g. Ubuntu 22.04/24.04).
+
+### Deploy on Ubuntu with Docker
+
+```bash
+# 1. Install Docker (skip if already installed)
+curl -fsSL https://get.docker.com | sudo sh
+sudo usermod -aG docker $USER && newgrp docker
+
+# 2. Get the code
+git clone <your-repo-url> autoscheduler && cd autoscheduler
+#   (or copy this directory to the server, e.g. with rsync/scp)
+
+# 3. Configure
+cp .env.example .env
+cp config/config.example.yaml config/config.yaml
+nano .env                     # tokens and passwords
+nano config/config.yaml       # working hours, calendars, rules
+chmod 600 .env
+
+# 4. Build and check connectivity
+docker compose build
+docker compose run --rm autoscheduler check
+
+# 5. Preview what would be scheduled (writes nothing)
+docker compose run --rm autoscheduler plan
+
+# 6. Start the service
+docker compose up -d
+docker compose logs -f
+```
+
+`.env.example` starts with `AUTOSCHEDULER_DRY_RUN=true`, so the service only logs its plans at
+first. When you are happy with the plan, set it to `false` and run `docker compose up -d` again.
+
+The SQLite database lives in the named volume `autoscheduler-data`, mounted at `/data`. The
+config directory is mounted read-only.
+
+### Updating
+
+```bash
+git pull
+docker compose build && docker compose up -d
+```
+
+### Backups
+
+Everything stateful is in `/data/autoscheduler.db`:
+
+```bash
+docker compose exec autoscheduler python -c "import sqlite3; s=sqlite3.connect('/data/autoscheduler.db'); s.backup(sqlite3.connect('/data/backup.db'))"
+docker compose cp autoscheduler:/data/backup.db ./backup.db
+```
+
+Losing the database is not fatal. Existing blocks are re-adopted from their calendar properties.
+Locks you set by dragging are re-learned only from future moves.
+
+### Uninstall or reset
+
+```bash
+docker compose run --rm autoscheduler cleanup          # shows how many future blocks would be deleted
+docker compose run --rm autoscheduler cleanup --yes    # deletes future planned blocks
+docker compose down -v                                 # removes the container and the database
+```
+
+You can also delete the *Todoist Schedule* calendar in Apple Calendar.
+
+## Configuration
+
+All options are in [`config/config.example.yaml`](config/config.example.yaml) with comments.
+These environment variables override the YAML values:
+
+| Variable | Purpose |
+|---|---|
+| `TODOIST_API_TOKEN` | Todoist personal API token |
+| `ICLOUD_USERNAME` / `ICLOUD_APP_PASSWORD` | Apple ID email and app-specific password |
+| `CALDAV_URL` | Default `https://caldav.icloud.com` |
+| `AUTOSCHEDULER_API_KEY` | Protects every HTTP endpoint except `/healthz` |
+| `AUTOSCHEDULER_DRY_RUN` | `true` = compute and log only |
+| `AUTOSCHEDULER_TIMEZONE`, `AUTOSCHEDULER_LOG_LEVEL`, `AUTOSCHEDULER_DB`, `AUTOSCHEDULER_CONFIG` | Self-explanatory |
+
+The most important settings:
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `scheduling.working_hours` | Mon–Fri 09–17 | Local time ranges per weekday. Leave a day out to keep it free. |
+| `scheduling.breaks` | 12:00–13:00 | Recurring breaks, optionally limited to certain days. |
+| `scheduling.buffer_before/after_events_minutes` | 5 | Free time kept around appointments. |
+| `scheduling.daily_capacity_minutes` | 360 | Maximum task time per day (`weekday_capacity_minutes` overrides it per day). |
+| `scheduling.min/max_block_minutes`, `allow_splitting` | 15 / 120 / true | Chunking of long tasks. |
+| `scheduling.horizon_days` | 14 | How far ahead to plan. |
+| `scheduling.missed_grace_minutes` | 60 | After a block ends, how long you have to tick off the task before it is rescheduled. |
+| `scheduling.due_date_mode` | `soft_deadline` | See [Due date vs. deadline](#due-date-vs-deadline). |
+| `scheduling.manual_move_policy` | `lock` | `lock` = dragged blocks stay put. `ignore` = they may be moved again. |
+| `scheduling.deleted_event_policy` | `skip_day` | `reschedule`, `skip_day`, or `unschedule` (until the task changes). |
+| `calendar.busy_calendars` | all | Which calendars block time. `ignore_calendars` excludes some. |
+| `calendar.target_calendar` | `Todoist Schedule` | Calendar owned by the scheduler. Don't put important events there. |
+| `todoist.require_labels` / `exclude_labels` / `include_projects` | – | Choose which tasks get scheduled. |
+| `todoist.write_back` | `none` | `label` adds the `scheduled` label to tasks that have a block. |
+
+## HTTP API
+
+The service listens on port 8080. The compose file binds it to `127.0.0.1` only. When
+`AUTOSCHEDULER_API_KEY` is set, send it as the `X-API-Key` header or the `?key=` parameter.
+
+| Method & path | Purpose |
+|---|---|
+| `GET /healthz` | Liveness and last-run status (no auth; used by the Docker healthcheck). |
+| `GET /` | Minimal HTML overview of upcoming blocks. |
+| `GET /status` | Loop state, last run, next run. |
+| `GET /plan` | Upcoming blocks from the database (no external calls). |
+| `POST /preview` | Dry-run cycle against live data. Writes nothing. |
+| `POST /run?full_sync=true&wait=true` | Run a cycle now. Useful from an iOS Shortcut after adding tasks. |
+| `GET /runs` | Recent cycle history with warnings and errors. |
+| `GET /docs` | OpenAPI UI. |
+
+To reach the API from your phone, put it behind a reverse proxy (Caddy or Traefik) or use
+Tailscale. Don't expose port 8080 directly.
+
+## Development
+
+```bash
+python3 -m venv .venv && .venv/bin/pip install -e '.[dev]'
+.venv/bin/pytest
+.venv/bin/ruff check src tests
+cp config/config.example.yaml config/config.yaml   # then:
+AUTOSCHEDULER_CONFIG=config/config.yaml AUTOSCHEDULER_DB=./data/dev.db \
+  TODOIST_API_TOKEN=… ICLOUD_USERNAME=… ICLOUD_APP_PASSWORD=… .venv/bin/autoscheduler plan
+python scripts/caldav_probe.py   # quick iCloud connectivity check
+```
+
+The architecture, the API research notes and the roadmap are in [`docs/PLAN.md`](docs/PLAN.md).
+The scheduling engine (`src/autoscheduler/engine`) is a pure function and is covered by unit
+tests. The full cycle is tested end-to-end against in-memory fakes (`tests/fakes.py`).
+
+### Project layout
+
+```
+src/autoscheduler/
+  config.py      YAML + env settings          domain.py   shared dataclasses
+  ports.py       TaskSource / CalendarGateway db.py       SQLite repository
+  todoist/       Todoist API v1 client        calendar/   CalDAV gateway + iCalendar
+  engine/        availability, scoring, placement (pure)
+  estimation/    duration estimator chain     ai/         AI extension points
+  tasks.py       eligibility + event text     reconcile.py  one scheduling cycle
+  service.py     loop, locking, backoff       web/        FastAPI
+```
+
+## Roadmap
+
+* **AI duration estimation**: implement `estimation.DurationEstimator` with an LLM and insert it
+  into the chain (`ai.build_extensions`). Correct the estimates using the `feedback` table
+  (actual completion vs. planned).
+* **Task preparation**: `ai.TaskPreparer` adds checklists and context to the event description.
+* **Task breakdown**: `ai.TaskBreakdown` proposes Todoist subtasks for large or vague tasks.
+* **Preference learning**: `ai.PreferenceLearner` turns manual moves into preferred hours per
+  label or project. A statistical baseline (`ManualMoveStatsLearner`) is included. The engine
+  accepts `hints` already.
+* Todoist webhooks as an instant trigger (needs an OAuth app and a public HTTPS URL).
+* Partial-progress tracking for split tasks. Today a missed block reschedules the full duration.
+
+## Limitations
+
+* Only one Todoist account and one iCloud account per instance.
+* iCloud has no push for third-party CalDAV clients, so changes are picked up on the next poll.
+* Recurring Todoist tasks are scheduled for their next occurrence only, and never before its due date.
+* A task with locked blocks gets only its remaining estimated time planned.
+
+## License
+
+MIT

@@ -1,0 +1,209 @@
+"""Command line interface.
+
+    autoscheduler serve              # background loop + HTTP API (default in Docker)
+    autoscheduler check              # validate config and test Todoist + iCloud connectivity
+    autoscheduler plan               # dry run: show what would be scheduled
+    autoscheduler run [--full-sync]  # run one cycle now
+    autoscheduler cleanup            # delete all future scheduler blocks from the calendar
+"""
+
+from __future__ import annotations
+
+import argparse
+import logging
+import signal
+import sys
+from datetime import UTC, datetime
+
+from . import __version__
+from .config import Settings, load_settings
+from .db import Database
+from .domain import BlockStatus, Interval
+
+
+def _setup_logging(level: str) -> None:
+    logging.basicConfig(
+        level=getattr(logging, level.upper(), logging.INFO),
+        format="%(asctime)s %(levelname)-7s %(name)s: %(message)s",
+    )
+    for noisy in ("httpx", "httpcore", "caldav", "niquests", "urllib3"):
+        logging.getLogger(noisy).setLevel(logging.WARNING)
+
+
+def _require_credentials(settings: Settings) -> None:
+    problems = settings.validate_credentials()
+    if problems:
+        for p in problems:
+            print(f"config error: {p}", file=sys.stderr)
+        sys.exit(2)
+
+
+def cmd_serve(settings: Settings, db: Database, args: argparse.Namespace) -> int:
+    from .service import SchedulerService
+
+    service = SchedulerService(settings, db)
+    service.start()
+
+    def _shutdown(*_: object) -> None:
+        service.stop()
+        sys.exit(0)
+
+    signal.signal(signal.SIGTERM, _shutdown)
+    if not settings.server.enabled:
+        signal.signal(signal.SIGINT, _shutdown)
+        signal.pause()
+        return 0
+
+    import uvicorn
+
+    from .web.app import create_app
+
+    try:
+        uvicorn.run(
+            create_app(service),
+            host=settings.server.host,
+            port=settings.server.port,
+            log_level=settings.log_level.lower(),
+            access_log=False,
+        )
+    finally:
+        service.stop()
+    return 0
+
+
+def _print_report(report, settings: Settings) -> None:
+    tz = settings.tz
+    print(f"\n{'DRY RUN – ' if report.dry_run else ''}{len(report.plan)} upcoming blocks:")
+    for row in report.plan:
+        start = datetime.fromisoformat(row["start"])
+        end = datetime.fromisoformat(row["end"])
+        deadline = f"  ⚑ {row['deadline']}" if row["deadline"] else ""
+        print(
+            f"  {start:%a %d.%m %H:%M}–{end:%H:%M}  [{row['status']:<7}] "
+            f"P{5 - row['priority']} {row['title']} ({row['chunk']}){deadline}"
+        )
+    if report.actions:
+        print("\nCalendar changes" + (" (not applied)" if report.dry_run else "") + ":")
+        for a in report.actions:
+            when = a.start.astimezone(tz).strftime("%a %d.%m %H:%M") if a.start else ""
+            print(f"  {a.kind:<7} {when}  {a.title or a.task_id} {a.note}")
+    for u in report.unscheduled:
+        print(f"  ! unscheduled {u['task_id']}: {u['reason']}")
+    for task_id, deadline in report.deadline_misses.items():
+        print(f"  ! deadline at risk {task_id}: {deadline}")
+    for w in report.warnings:
+        print(f"  warning: {w}")
+    for e in report.errors:
+        print(f"  error: {e}")
+
+
+def cmd_run(settings: Settings, db: Database, args: argparse.Namespace, dry: bool) -> int:
+    from .service import SchedulerService
+
+    service = SchedulerService(settings, db)
+    try:
+        report = service.run_once(trigger="cli", dry_run=dry, force_full_sync=args.full_sync)
+    finally:
+        service.stop()
+    _print_report(report, settings)
+    return 1 if report.errors else 0
+
+
+def cmd_check(settings: Settings, db: Database, args: argparse.Namespace) -> int:
+    from .calendar import CalDAVGateway
+    from .todoist import TodoistClient
+
+    ok = True
+    print(f"autoscheduler {__version__} – timezone {settings.timezone}")
+    try:
+        with TodoistClient(settings.todoist.api_token, settings.tz) as client:
+            result = client.sync(None)
+        open_tasks = sum(1 for t in result.tasks if t.is_open)
+        print(f"✔ Todoist: {open_tasks} open tasks, {len(result.projects)} projects")
+    except Exception as exc:
+        ok = False
+        print(f"✘ Todoist: {exc}")
+    gateway = CalDAVGateway(settings.calendar, settings.tz)
+    try:
+        names = gateway.list_calendars()
+        print(f"✔ iCloud: calendars = {', '.join(names)}")
+        if settings.calendar.target_calendar not in names:
+            action = "will be created" if settings.calendar.create_target_calendar else "MISSING"
+            print(f"  target calendar '{settings.calendar.target_calendar}' {action}")
+        now = datetime.now(UTC)
+        from datetime import timedelta
+
+        busy = gateway.list_busy_events(Interval(now, now + timedelta(days=7)))
+        print(f"✔ iCloud: {len(busy)} events in busy calendars over the next 7 days")
+    except Exception as exc:
+        ok = False
+        print(f"✘ iCloud: {exc}")
+    finally:
+        gateway.close()
+    return 0 if ok else 1
+
+
+def cmd_cleanup(settings: Settings, db: Database, args: argparse.Namespace) -> int:
+    """Delete future scheduler-owned events (e.g. before uninstalling)."""
+    from .calendar import CalDAVGateway
+
+    now = datetime.now(UTC)
+    statuses = [BlockStatus.PLANNED] + ([BlockStatus.LOCKED] if args.include_locked else [])
+    gateway = CalDAVGateway(settings.calendar, settings.tz)
+    removed = 0
+    try:
+        for block in db.blocks(statuses=statuses):
+            if block.start <= now:
+                continue
+            if args.yes:
+                if block.href:
+                    gateway.delete_event(block.href, None)
+                db.update_block(block.id, status=BlockStatus.REMOVED)
+            removed += 1
+    finally:
+        gateway.close()
+    verb = "deleted" if args.yes else "would delete (pass --yes)"
+    print(f"{verb} {removed} future blocks")
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(prog="autoscheduler", description=__doc__,
+                                     formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--config", help="path to config.yaml (default $AUTOSCHEDULER_CONFIG "
+                        "or /config/config.yaml)")
+    parser.add_argument("--version", action="version", version=__version__)
+    sub = parser.add_subparsers(dest="command")
+    sub.add_parser("serve", help="run the background loop and HTTP API")
+    sub.add_parser("check", help="validate configuration and connectivity")
+    p_plan = sub.add_parser("plan", help="dry run: show the plan without writing")
+    p_plan.add_argument("--full-sync", action="store_true")
+    p_run = sub.add_parser("run", help="run one scheduling cycle now")
+    p_run.add_argument("--full-sync", action="store_true")
+    p_clean = sub.add_parser("cleanup", help="delete future scheduler blocks")
+    p_clean.add_argument("--include-locked", action="store_true")
+    p_clean.add_argument("--yes", action="store_true")
+    args = parser.parse_args(argv)
+
+    settings = load_settings(args.config)
+    _setup_logging(settings.log_level)
+    command = args.command or "serve"
+    _require_credentials(settings)
+    db = Database(settings.database_path)
+
+    if command == "serve":
+        return cmd_serve(settings, db, args)
+    if command == "check":
+        return cmd_check(settings, db, args)
+    if command == "plan":
+        return cmd_run(settings, db, args, dry=True)
+    if command == "run":
+        return cmd_run(settings, db, args, dry=False)
+    if command == "cleanup":
+        return cmd_cleanup(settings, db, args)
+    parser.error(f"unknown command {command}")
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

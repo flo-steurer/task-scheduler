@@ -16,7 +16,7 @@ from datetime import time
 from enum import StrEnum
 from pathlib import Path
 from typing import Annotated
-from zoneinfo import ZoneInfo
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
@@ -159,6 +159,9 @@ class SchedulingConfig(_Model):
     manual_move_policy: ManualMovePolicy = ManualMovePolicy.LOCK
     deleted_event_policy: DeletedEventPolicy = DeletedEventPolicy.SKIP_DAY
     keep_past_blocks: bool = True  # leave past/missed blocks in the calendar as history
+    # A block that ended less than this long ago still counts as "work done" while the user
+    # catches up on ticking off the task; only afterwards is it treated as missed.
+    missed_grace_minutes: int = Field(60, ge=0)
     stable_replanning: bool = True  # keep existing valid blocks instead of reshuffling
     priority_weights: dict[int, float] = Field(
         default_factory=lambda: {4: 40.0, 3: 25.0, 2: 10.0, 1: 0.0}
@@ -237,7 +240,10 @@ class Settings(_Model):
     @field_validator("timezone")
     @classmethod
     def _check_tz(cls, value: str) -> str:
-        ZoneInfo(value)  # raises if unknown
+        try:
+            ZoneInfo(value)
+        except (ZoneInfoNotFoundError, ValueError) as exc:
+            raise ValueError(f"unknown timezone {value!r}") from exc
         return value
 
     @property

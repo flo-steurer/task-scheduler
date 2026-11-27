@@ -1,0 +1,350 @@
+"""Deterministic placement of tasks into working time."""
+
+from __future__ import annotations
+
+from collections import defaultdict
+from collections.abc import Sequence
+from dataclasses import dataclass
+from datetime import date, datetime, timedelta
+from zoneinfo import ZoneInfo
+
+from ..config import WEEKDAYS, SchedulingConfig
+from ..domain import ExistingBlock, Interval, Placement, PlannableTask, PlanResult, UnscheduledTask
+from .availability import _midnight, _subtract, _utc, _utc_interval, free_intervals
+from .scoring import score_task
+
+_MINUTE = timedelta(minutes=1)
+_DAY = timedelta(days=1)
+
+
+def _is_aligned(local: datetime, granularity: int) -> bool:
+    return (
+        local.second == local.microsecond == 0
+        and (local.hour * 60 + local.minute) % granularity == 0
+    )
+
+
+def _round_up(moment: datetime, tz: ZoneInfo, granularity: int) -> datetime:
+    # Advance in elapsed time so skipped wall times are ignored and repeated times
+    # can be selected in chronological order.
+    while not _is_aligned(local := moment.astimezone(tz), granularity):
+        moment += _MINUTE - timedelta(seconds=local.second, microseconds=local.microsecond)
+    return moment
+
+
+def _count_minutes(used: dict[date, timedelta], block: Interval, tz: ZoneInfo) -> None:
+    start = block.start
+    day = start.astimezone(tz).date()
+    while start < block.end:
+        end = min(block.end, _midnight(day + _DAY, tz))
+        used[day] = used.get(day, timedelta()) + (end - start)
+        start = end
+        day += _DAY
+
+
+@dataclass
+class _Schedule:
+    cfg: SchedulingConfig
+    tz: ZoneInfo
+    free: list[Interval]
+    used: dict[date, timedelta]
+
+    def capacity(self, day: date) -> timedelta:
+        weekday = WEEKDAYS[day.weekday()]
+        return self.cfg.capacity_for(weekday) * _MINUTE - self.used.get(day, timedelta())
+
+    def reserve(self, block: Interval) -> None:
+        gap = self.cfg.gap_between_tasks_minutes * _MINUTE
+        self.free = _subtract(self.free, [Interval(block.start - gap, block.end + gap)])
+        _count_minutes(self.used, block, self.tz)
+
+
+@dataclass(frozen=True)
+class _RankedTask:
+    task: PlannableTask
+    score: float
+    earliest: datetime
+    deadline_end: datetime | None
+
+
+def _fits_split(remaining: int, cfg: SchedulingConfig) -> bool:
+    """Can the minutes fit into valid blocks, regardless of slot availability?"""
+    if remaining <= cfg.max_block_minutes:
+        return True
+
+    step = cfg.granularity_minutes
+    minimum = cfg.min_block_minutes
+    maximum = cfg.max_block_minutes
+    chunk_min = minimum + (-minimum % step)
+    chunk_max = maximum - maximum % step
+    # Nonfinal chunks are multiples of the step, so the last chunk must have
+    # the same remainder modulo the step as the total duration.
+    tail_min = minimum + (remaining - minimum) % step
+    tail_max = maximum - (maximum - remaining) % step
+    if chunk_min > chunk_max or tail_min > tail_max:
+        return False
+    fewest_chunks = (remaining - tail_max + chunk_max - 1) // chunk_max
+    most_chunks = (remaining - tail_min) // chunk_min
+    return fewest_chunks <= most_chunks
+
+
+def _block_size(remaining: int, limit: int, splittable: bool, cfg: SchedulingConfig) -> int:
+    if not splittable:
+        return remaining if remaining <= limit else 0
+    if remaining <= min(limit, cfg.max_block_minutes):
+        return remaining
+
+    step = cfg.granularity_minutes
+    largest = min(limit, cfg.max_block_minutes, remaining - cfg.min_block_minutes)
+    size = largest - largest % step
+    if size < cfg.min_block_minutes:
+        return 0
+    if not _fits_split(remaining, cfg):
+        # The configured sizes cannot fit the full duration, but a partial plan is possible.
+        return size
+    for candidate in range(size, cfg.min_block_minutes - 1, -step):
+        if _fits_split(remaining - candidate, cfg):
+            return candidate
+    return 0
+
+
+def _next_block(
+    ranked: _RankedTask, remaining: int, splittable: bool, schedule: _Schedule
+) -> Interval | None:
+    for free in schedule.free:
+        if free.end <= ranked.earliest:
+            continue
+        start = _round_up(
+            max(free.start, ranked.earliest), schedule.tz, schedule.cfg.granularity_minutes
+        )
+        if start >= free.end:
+            continue
+        day = start.astimezone(schedule.tz).date()
+        if day in ranked.task.blocked_dates:
+            continue
+        limit = min(free.end - start, schedule.capacity(day)) // _MINUTE
+        size = _block_size(remaining, limit, splittable, schedule.cfg)
+        if size:
+            return Interval(start, start + size * _MINUTE)
+    return None
+
+
+def _reuse_blocks(
+    ranked: _RankedTask,
+    existing: Sequence[ExistingBlock],
+    schedule: _Schedule,
+    placements: list[Placement],
+) -> None:
+    task, cfg, tz = ranked.task, schedule.cfg, schedule.tz
+    remaining = task.duration_minutes
+    splittable = cfg.allow_splitting and task.splittable
+    for block in existing:
+        interval = _utc_interval(block.interval)
+        local_start = interval.start.astimezone(tz)
+        day = local_start.date()
+        size = interval.minutes
+        if (
+            size <= 0
+            or interval.duration != size * _MINUTE
+            or size > remaining
+            or (not splittable and size != remaining)
+            or (splittable and not min(cfg.min_block_minutes, remaining) <= size <= cfg.max_block_minutes)
+            or 0 < remaining - size < cfg.min_block_minutes
+            or (splittable and _fits_split(remaining, cfg) and not _fits_split(remaining - size, cfg))
+            or interval.start < ranked.earliest
+            or not _is_aligned(local_start, cfg.granularity_minutes)
+            or day in task.blocked_dates
+            or interval.duration > schedule.capacity(day)
+            or (ranked.deadline_end is not None and interval.end > ranked.deadline_end)
+            or not any(free.start <= interval.start and interval.end <= free.end for free in schedule.free)
+        ):
+            continue
+        schedule.reserve(interval)
+        placements.append(Placement(task.task_id, 0, interval, reused_block_id=block.block_id))
+        remaining -= size
+        if remaining == 0:
+            break
+
+
+def _missed_deadline(ranked: _RankedTask, placements: Sequence[Placement]) -> bool:
+    deadline_end = ranked.deadline_end
+    return deadline_end is not None and (
+        sum(p.interval.minutes for p in placements) < ranked.task.duration_minutes
+        or any(p.interval.end > deadline_end for p in placements)
+    )
+
+
+def _plan_tasks(
+    tasks: Sequence[_RankedTask],
+    initial: _Schedule,
+    existing: dict[str, list[ExistingBlock]],
+    reuse_disabled: set[str],
+) -> tuple[dict[str, list[Placement]], set[str]]:
+    schedule = _Schedule(initial.cfg, initial.tz, initial.free, initial.used.copy())
+    placements: dict[str, list[Placement]] = {entry.task.task_id: [] for entry in tasks}
+    for entry in tasks:
+        task_id = entry.task.task_id
+        if task_id in existing and task_id not in reuse_disabled:
+            _reuse_blocks(entry, existing[task_id], schedule, placements[task_id])
+
+    misses = set()
+    for entry in tasks:
+        task = entry.task
+        chunks = placements[task.task_id]
+        remaining = task.duration_minutes - sum(chunk.interval.minutes for chunk in chunks)
+        splittable = schedule.cfg.allow_splitting and task.splittable
+        while remaining > 0:
+            block = _next_block(entry, remaining, splittable, schedule)
+            if block is None:
+                break
+            schedule.reserve(block)
+            chunks.append(Placement(task.task_id, 0, block))
+            remaining -= block.minutes
+        if _missed_deadline(entry, chunks):
+            misses.add(task.task_id)
+    return placements, misses
+
+
+def _plan_with_repair(
+    tasks: Sequence[_RankedTask],
+    initial: _Schedule,
+    existing: dict[str, list[ExistingBlock]],
+) -> dict[str, list[Placement]]:
+    scores = {entry.task.task_id: entry.score for entry in tasks}
+    disabled: set[str] = set()
+    placements, misses = _plan_tasks(tasks, initial, existing, disabled)
+    while misses:
+        reused = {
+            task_id
+            for task_id, chunks in placements.items()
+            if any(chunk.reused_block_id is not None for chunk in chunks)
+        }
+        if not reused:
+            break
+        earlier_successes: set[str] = set()
+        for task_id, score in scores.items():
+            if task_id not in misses:
+                earlier_successes.add(task_id)
+                continue
+            own = {task_id} & reused
+            lower = {other for other in existing.keys() - disabled if scores.get(other, score) < score}
+            options = [option for option in (own, lower, lower | own) if option & reused]
+            tried: set[frozenset[str]] = set()
+            for option in options:
+                key = frozenset(option)
+                if key in tried:
+                    continue
+                tried.add(key)
+                candidate_disabled = disabled | option
+                candidate, candidate_misses = _plan_tasks(
+                    tasks, initial, existing, candidate_disabled
+                )
+                if task_id not in candidate_misses and earlier_successes.isdisjoint(candidate_misses):
+                    disabled = candidate_disabled
+                    placements, misses = candidate, candidate_misses
+                    break
+            else:
+                continue
+            # An accepted repair disables at least one active reuse. Recheck in score order.
+            break
+        else:
+            break
+    return placements
+
+
+def plan(
+    tasks: Sequence[PlannableTask],
+    busy: Sequence[Interval],
+    existing: Sequence[ExistingBlock],
+    cfg: SchedulingConfig,
+    tz: ZoneInfo,
+    now: datetime,
+    *,
+    fixed: Sequence[Interval] = (),
+    horizon_end: datetime | None = None,
+    hints: object | None = None,
+) -> PlanResult:
+    """Place tasks within the local-day horizon, using existing blocks as reuse hints.
+
+    Preference-learning hints are reserved for a future implementation.
+    """
+    now = _utc(now)
+    today = now.astimezone(tz).date()
+    start = _round_up(now + cfg.lead_time_minutes * _MINUTE, tz, cfg.granularity_minutes)
+    end = (
+        _midnight(today + timedelta(days=cfg.horizon_days + 1), tz)
+        if horizon_end is None
+        else _utc(horizon_end)
+    )
+
+    ranked = sorted(
+        (
+            _RankedTask(
+                task,
+                score_task(task, today, cfg),
+                max(start, _utc(task.earliest_start)) if task.earliest_start else start,
+                _midnight(task.deadline + _DAY, tz) if task.deadline else None,
+            )
+            for task in tasks
+            if task.duration_minutes > 0
+        ),
+        key=lambda entry: (
+            -entry.score,
+            entry.task.deadline or date.max,
+            entry.task.due_date or date.max,
+            entry.task.order_hint,
+            entry.task.task_id,
+        ),
+    )
+    result = PlanResult()
+    occupied = list(map(_utc_interval, fixed))
+    appointments = list(map(_utc_interval, busy))
+    normal = []
+    pinned: dict[str, list[Placement]] = {}
+    for entry in ranked:
+        task = entry.task
+        fixed_start = _utc(task.fixed_start) if task.fixed_start is not None else None
+        if fixed_start is None or fixed_start < now:
+            normal.append(entry)
+            continue
+        interval = Interval(fixed_start, fixed_start + task.duration_minutes * _MINUTE)
+        pinned[task.task_id] = []
+        if interval.end <= end:
+            pinned[task.task_id].append(Placement(task.task_id, 0, interval))
+            occupied.append(interval)
+            if any(interval.overlaps(event) for event in appointments):
+                result.warnings.append(f"Fixed start for task {task.task_id} overlaps a calendar event.")
+
+    reusable: dict[str, list[ExistingBlock]] = defaultdict(list)
+    if cfg.stable_replanning:
+        for block in existing:
+            if not block.locked:
+                reusable[block.task_id].append(block)
+        for blocks in reusable.values():
+            blocks.sort(key=lambda block: (_utc_interval(block.interval), block.block_id))
+
+    used: dict[date, timedelta] = {}
+    for interval in occupied:
+        _count_minutes(used, interval, tz)
+    free = free_intervals(Interval(start, end), appointments, cfg, tz, fixed=occupied) if start < end else []
+    placements = _plan_with_repair(normal, _Schedule(cfg, tz, free, used), reusable) | pinned
+    for entry in ranked:
+        task = entry.task
+        chunks = placements[task.task_id]
+        for index, chunk in enumerate(sorted(chunks, key=lambda p: p.interval.start)):
+            chunk.chunk_index = index
+            result.placements.append(chunk)
+        minutes = sum(chunk.interval.minutes for chunk in chunks)
+        if minutes < task.duration_minutes:
+            if task.task_id in pinned:
+                reason = "Fixed-start block falls outside the scheduling horizon."
+            elif minutes:
+                reason = "Insufficient eligible time to schedule the remaining minutes within the horizon."
+            else:
+                reason = "No eligible time for a task block within the horizon."
+            result.unscheduled.append(UnscheduledTask(task.task_id, reason, minutes))
+        if task.deadline is not None and _missed_deadline(entry, chunks):
+            result.deadline_misses[task.task_id] = task.deadline
+            result.warnings.append(f"Task {task.task_id} misses its deadline of {task.deadline}.")
+    result.placements.sort(key=lambda chunk: (chunk.interval.start, chunk.task_id))
+    return result

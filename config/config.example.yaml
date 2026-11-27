@@ -1,0 +1,77 @@
+# autoscheduler configuration. Copy to config/config.yaml and adjust.
+# Secrets are best supplied via environment variables (.env), see .env.example.
+
+timezone: Europe/Vienna
+log_level: INFO
+# database_path: /data/autoscheduler.db
+
+todoist:
+  # api_token: set TODOIST_API_TOKEN instead
+  include_projects: []          # project names; empty = all projects
+  exclude_projects: []
+  require_labels: []            # e.g. ["autoschedule"] to opt in per task
+  exclude_labels: [no-autoschedule]
+  include_undated: true         # also schedule tasks without due date/deadline
+  include_subtasks: true
+  only_assigned_to_me: true
+  write_back: none              # none | label  (label = add "scheduled" label to planned tasks)
+  scheduled_label: scheduled
+  full_sync_interval_hours: 24
+
+calendar:
+  url: https://caldav.icloud.com
+  # username / password: set ICLOUD_USERNAME and ICLOUD_APP_PASSWORD instead
+  busy_calendars: []            # calendar names that block time; empty = all except target
+  ignore_calendars: [Birthdays, Holidays, "Siri Suggestions"]
+  target_calendar: Todoist Schedule   # created automatically, owned by the scheduler
+  create_target_calendar: true
+  event_title_prefix: ""        # e.g. "✓ "
+  all_day_events_block: false
+  transparent_events_block: false   # events shown as "free"
+  tentative_events_block: true
+
+scheduling:
+  horizon_days: 14
+  working_hours:                # local time; omit a day to keep it free
+    mon: ["09:00-12:00", "13:00-17:30"]
+    tue: ["09:00-12:00", "13:00-17:30"]
+    wed: ["09:00-12:00", "13:00-17:30"]
+    thu: ["09:00-12:00", "13:00-17:30"]
+    fri: ["09:00-12:00", "13:00-15:00"]
+  breaks:
+    - "10:30-10:45"
+    - { start: "15:00", end: "15:15", days: [mon, tue, wed, thu] }
+  buffer_before_events_minutes: 10
+  buffer_after_events_minutes: 10
+  gap_between_tasks_minutes: 5
+  daily_capacity_minutes: 300   # max task time per day
+  weekday_capacity_minutes: { fri: 180 }
+  min_block_minutes: 15
+  max_block_minutes: 90
+  allow_splitting: true
+  default_duration_minutes: 30
+  label_durations: { quick: 15, call: 30, deep-work: 120 }
+  granularity_minutes: 15
+  lead_time_minutes: 15
+  due_date_mode: soft_deadline  # soft_deadline | start_date | ignore
+  respect_due_times: true       # due with a time → block at exactly that time
+  manual_move_policy: lock      # lock | ignore
+  deleted_event_policy: skip_day  # reschedule | skip_day | unschedule
+  keep_past_blocks: true
+  missed_grace_minutes: 60     # ended blocks count as done this long before being 'missed'
+  stable_replanning: true
+  priority_weights: { 4: 40, 3: 25, 2: 10, 1: 0 }
+
+sync:
+  interval_minutes: 5
+  dry_run: false                # AUTOSCHEDULER_DRY_RUN=true overrides
+  lookback_days: 7
+
+server:
+  enabled: true
+  host: 0.0.0.0
+  port: 8080
+  # api_key: set AUTOSCHEDULER_API_KEY instead
+
+ai:
+  enabled: false                # reserved for future AI features
