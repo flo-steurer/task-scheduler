@@ -28,6 +28,7 @@ class Estimate:
     source: str  # "todoist" | "title" | "label" | "default" | "ai" | "learned"
     confidence: float = 1.0
     category: str | None = None  # AI task category (focus, admin, …) when known
+    adjustment: float | None = None  # learned duration factor applied to ``minutes``, if any
 
 
 @runtime_checkable

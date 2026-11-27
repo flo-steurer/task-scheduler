@@ -160,6 +160,9 @@ class PlannableTask:
     order_hint: int = 0  # stable tie-breaker (e.g. Todoist child_order)
     blocked_dates: set[date] = field(default_factory=set)  # local dates to avoid
     estimated: bool = False  # True when the duration came from an estimator
+    # Preference per local hour of day (24 values in [-1, 1]; +1 = preferred, -1 = avoid).
+    # None = no preference: the engine then behaves exactly as without preferences.
+    hour_preference: tuple[float, ...] | None = None
 
 
 @dataclass(slots=True)

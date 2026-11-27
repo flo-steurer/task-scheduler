@@ -227,6 +227,11 @@ class SchedulingConfig(_Model):
     # catches up on ticking off the task; only afterwards is it treated as missed.
     missed_grace_minutes: int = Field(60, ge=0)
     stable_replanning: bool = True  # keep existing valid blocks instead of reshuffling
+    # Time preferences (PlannableTask.hour_preference): how many minutes of delay a fully
+    # preferred hour is worth compared with a neutral one, and how many local days a task may
+    # be shifted beyond its earliest feasible day to reach a preferred hour.
+    preference_strength_minutes: int = Field(90, ge=0)
+    preference_max_shift_days: int = Field(1, ge=0, le=7)
     priority_weights: dict[int, float] = Field(
         default_factory=lambda: {4: 40.0, 3: 25.0, 2: 10.0, 1: 0.0}
     )
@@ -266,6 +271,31 @@ class SchedulingConfig(_Model):
 
     def capacity_for(self, weekday: str) -> int:
         return self.weekday_capacity_minutes.get(weekday, self.daily_capacity_minutes)
+
+
+class LearningConfig(_Model):
+    """Learning from behaviour: duration corrections and preferred times."""
+
+    enabled: bool = True
+    # Explicit preferred local times, keyed by "category:<name>", "project:<name>",
+    # "label:<name>" or a bare category name, e.g. {"focus": ["08:00-12:00"]}.
+    preferred_times: dict[str, list[TimeRange]] = Field(default_factory=dict)
+    learn_durations: bool = True
+    learn_times: bool = True
+    # Estimate sources whose minutes are corrected by learned factors. Explicit Todoist
+    # durations ("todoist") and title hints ("title") are never adjusted unless listed.
+    adjust_sources: list[str] = Field(default_factory=lambda: ["ai", "default", "label"])
+    min_samples: int = Field(3, ge=1)  # observations needed before a key is used
+    max_duration_factor: float = Field(2.0, ge=1.0, le=5.0)  # factors are clamped to [1/x, x]
+    half_life_days: int = Field(60, ge=1)  # older observations count less
+    lookback_days: int = Field(180, ge=1)  # observations older than this are ignored
+
+    @field_validator("preferred_times", mode="before")
+    @classmethod
+    def _parse_preferred(cls, value: object) -> dict[str, list[TimeRange]]:
+        if not isinstance(value, dict):
+            raise ValueError("preferred_times must map a key to time ranges")
+        return {str(k): _parse_ranges(v) for k, v in value.items()}
 
 
 class SyncConfig(_Model):
@@ -315,6 +345,7 @@ class Settings(_Model):
     sync: SyncConfig = Field(default_factory=SyncConfig)
     server: ServerConfig = Field(default_factory=ServerConfig)
     ai: AIConfig = Field(default_factory=AIConfig)
+    learning: LearningConfig = Field(default_factory=LearningConfig)
 
     @field_validator("timezone")
     @classmethod
