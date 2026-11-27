@@ -9,3 +9,4 @@ config/config.yaml
 *.db
 *.db-*
 dist/
+.DS_Store
