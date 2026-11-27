@@ -145,5 +145,5 @@ Package layout (`src/autoscheduler`):
 6. AI duration + category estimates via Claude Code CLI (subscription token) ✔
 7. Learning from behaviour: duration factors and preferred hours per category/project/label ✔
 8. Todoist webhooks (OAuth connect) and partial progress (remaining-time hints, missed credit) ✔
-9. AI preparation notes ✔
+9. AI preparation notes, mobile dashboard with cookie login ✔
 10. Later: opt-in breakdown

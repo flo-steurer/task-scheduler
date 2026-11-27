@@ -424,7 +424,9 @@ header or the `?key=` parameter.
 | Method & path | Purpose |
 |---|---|
 | `GET /healthz` | Liveness and last-run status (no auth; used by the Docker healthcheck). |
-| `GET /` | Minimal HTML overview of upcoming blocks. |
+| `GET /` | Dashboard for your phone (see below). Log in at `/login`. |
+| `GET /login`, `POST /login`, `GET /logout` | Cookie login for the dashboard (90 days). |
+| `POST /ui/run`, `POST /ui/preview` | Dashboard buttons. |
 | `GET /status` | Loop state, last run, next run. |
 | `GET /plan` | Upcoming blocks from the database (no external calls). |
 | `POST /preview` | Dry-run cycle against live data. Writes nothing. |
@@ -437,6 +439,23 @@ header or the `?key=` parameter.
 
 Through Traefik the API is reachable from your phone, e.g. an iOS Shortcut can call
 `POST https://scheduler.example.com/run` with the `X-API-Key` header after you add tasks.
+
+### Dashboard
+
+Open `https://<your host>/` on your phone and log in once with `AUTOSCHEDULER_API_KEY`. You stay
+logged in for 90 days, and changing the key logs out all sessions. In Safari, *Share → Add to
+Home Screen* gives you an app icon.
+
+It shows:
+* status, the last and next run, and webhook activity
+* the blocks for today, tomorrow and the rest of the week, with how each duration was
+  estimated (AI, learned factor, reported rest)
+* anything that needs attention: errors, warnings, unscheduled tasks, deadline risks
+* what has been learned
+
+**Plan now** queues a cycle; **Preview** shows what a cycle would change without writing
+anything. The cookie also works for the JSON endpoints, so `/status` and `/learning` open
+directly in the browser.
 
 ## Development
 
