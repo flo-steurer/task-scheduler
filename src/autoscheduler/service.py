@@ -8,6 +8,7 @@ import traceback
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from time import monotonic
 
 from .ai.claude_code import ClaudeCodeLLM
 from .ai.estimates import AIDurationEstimator, AIEstimateService
@@ -57,6 +58,9 @@ class ServiceState:
     last_counts: dict | None = None
     consecutive_failures: int = 0
     next_run: datetime | None = None
+    last_webhook_at: datetime | None = None
+    webhooks_received: int = 0
+    last_trigger_reason: str | None = None
 
 
 class SchedulerService:
@@ -65,13 +69,18 @@ class SchedulerService:
         settings: Settings,
         db: Database,
         reconciler_factory: Callable[[Settings, Database], Reconciler] = build_reconciler,
+        *,
+        clock: Callable[[], float] = monotonic,
     ) -> None:
         self.settings = settings
         self.db = db
         self._factory = reconciler_factory
         self._reconciler: Reconciler | None = None
         self._lock = threading.Lock()
-        self._wake = threading.Event()
+        self._schedule = threading.Condition()
+        self._clock = clock
+        self._pending_run: tuple[float, str] | None = None
+        self._manual_run = False
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
         self.state = ServiceState()
@@ -90,6 +99,7 @@ class SchedulerService:
         dry = self.settings.sync.dry_run if dry_run is None else dry_run
         with self._lock:
             self.state.running = True
+            self.state.last_trigger_reason = trigger
             self.state.last_started = datetime.now(UTC)
             run_id = self.db.start_run(trigger, dry)
             try:
@@ -143,15 +153,52 @@ class SchedulerService:
         self._thread.start()
 
     def stop(self, timeout: float = 30) -> None:
-        self._stop.set()
-        self._wake.set()
+        with self._schedule:
+            self._stop.set()
+            self._schedule.notify()
         if self._thread:
             self._thread.join(timeout)
         self._close_reconciler()
 
     def trigger(self) -> None:
         """Ask the loop to run as soon as possible."""
-        self._wake.set()
+        with self._schedule:
+            self._manual_run = True
+            self._schedule.notify()
+
+    def request_run(self, reason: str, delay_seconds: float) -> None:
+        """Schedule a run at the first request's deadline and coalesce later requests."""
+        with self._schedule:
+            if self._pending_run is None:
+                self._pending_run = (self._clock() + max(0, delay_seconds), reason)
+                self._schedule.notify()
+
+    def record_webhook(self) -> None:
+        with self._schedule:
+            self.state.last_webhook_at = datetime.now(UTC)
+            self.state.webhooks_received += 1
+
+    def _wait_for_cycle(self, poll_at: float) -> str | None:
+        with self._schedule:
+            while not self._stop.is_set():
+                now = self._clock()
+                if self._manual_run:
+                    self._manual_run = False
+                    return "api"
+                if self._pending_run is not None:
+                    deadline, reason = self._pending_run
+                    if deadline <= now:
+                        self._pending_run = None
+                        return reason
+                    next_at = min(poll_at, deadline)
+                else:
+                    next_at = poll_at
+                if poll_at <= now:
+                    return "timer"
+                delay = next_at - now
+                self.state.next_run = datetime.now(UTC) + timedelta(seconds=delay)
+                self._schedule.wait(delay)
+            return None
 
     def _delay(self) -> timedelta:
         base = timedelta(minutes=self.settings.sync.interval_minutes)
@@ -166,9 +213,11 @@ class SchedulerService:
             self.settings.sync.interval_minutes,
             self.settings.sync.dry_run,
         )
-        while not self._stop.is_set():
+        poll_at = self._clock()
+        while (trigger := self._wait_for_cycle(poll_at)) is not None:
+            self.state.next_run = None
             try:
-                self.run_once(trigger="timer")
+                self.run_once(trigger=trigger)
             except GatewayError as exc:  # expected: network/auth problems → one log line
                 log.error(
                     "scheduling cycle failed (attempt %d): %s",
@@ -177,10 +226,8 @@ class SchedulerService:
                 )
             except Exception:
                 log.exception("scheduling cycle failed (attempt %d)", self.state.consecutive_failures)
-            delay = self._delay()
-            self.state.next_run = datetime.now(UTC) + delay
-            self._wake.wait(delay.total_seconds())
-            self._wake.clear()
+            poll_at = self._clock() + self._delay().total_seconds()
+        self.state.next_run = None
         log.info("scheduler loop stopped")
 
     def _close_reconciler(self) -> None:

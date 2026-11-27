@@ -102,6 +102,9 @@ class WriteBackMode(StrEnum):
 
 class TodoistConfig(_Model):
     api_token: str = ""
+    client_id: str = ""
+    client_secret: str = Field(default="", repr=False)
+    webhook_debounce_seconds: float = Field(5, ge=0, allow_inf_nan=False)
     base_url: str = "https://api.todoist.com/api/v1"
     # Task selection (all applied locally after sync):
     include_projects: list[str] = Field(default_factory=list)  # project names; empty = all
@@ -118,6 +121,10 @@ class TodoistConfig(_Model):
     scheduled_label: str = "scheduled"
     full_sync_interval_hours: int = 24  # periodic full resync as safety net
     request_timeout_seconds: float = 20.0
+
+    @property
+    def webhooks_enabled(self) -> bool:
+        return bool(self.client_id and self.client_secret)
 
 
 def _check_patterns(patterns: list[str]) -> list[str]:
@@ -307,6 +314,7 @@ class SyncConfig(_Model):
 
 
 class ServerConfig(_Model):
+    public_url: str | None = None
     enabled: bool = True
     host: str = "0.0.0.0"
     port: int = 8080
@@ -375,6 +383,9 @@ class Settings(_Model):
 
 
 ENV_OVERRIDES: dict[str, tuple[str, ...]] = {
+    "TODOIST_CLIENT_ID": ("todoist", "client_id"),
+    "TODOIST_CLIENT_SECRET": ("todoist", "client_secret"),
+    "AUTOSCHEDULER_PUBLIC_URL": ("server", "public_url"),
     "TODOIST_API_TOKEN": ("todoist", "api_token"),
     "ICLOUD_USERNAME": ("calendar", "username"),
     "ICLOUD_APP_PASSWORD": ("calendar", "password"),
@@ -404,4 +415,8 @@ def load_settings(
             for key in keys[:-1]:
                 node = node.setdefault(key, {})
             node[keys[-1]] = env[var]
+    if host := env.get("AUTOSCHEDULER_HOST"):
+        server = data.setdefault("server", {})
+        if not server.get("public_url"):
+            server["public_url"] = f"https://{host}"
     return Settings.model_validate(data)
