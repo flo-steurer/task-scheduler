@@ -10,9 +10,22 @@ services:
     volumes:
       - ./config:/config:ro
       - autoscheduler-data:/data
-    ports:
-      # Bound to localhost only; put a reverse proxy in front if you need remote access.
-      - "127.0.0.1:8080:8080"
+    # No host port is published: Traefik reaches the container over the shared Docker network.
+    networks:
+      - traefik
+    labels:
+      - traefik.enable=true
+      - traefik.docker.network=${TRAEFIK_NETWORK:-traefik}
+      - traefik.http.routers.autoscheduler.rule=Host(`${AUTOSCHEDULER_HOST:?set AUTOSCHEDULER_HOST in .env}`)
+      - traefik.http.routers.autoscheduler.entrypoints=${TRAEFIK_ENTRYPOINT:-websecure}
+      - traefik.http.routers.autoscheduler.tls=true
+      - traefik.http.routers.autoscheduler.tls.certresolver=${TRAEFIK_CERTRESOLVER:-letsencrypt}
+      - traefik.http.services.autoscheduler.loadbalancer.server.port=8080
+
+networks:
+  traefik:
+    external: true
+    name: ${TRAEFIK_NETWORK:-traefik}
 
 volumes:
   autoscheduler-data:

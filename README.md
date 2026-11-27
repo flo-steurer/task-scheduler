@@ -86,6 +86,9 @@ calendar block.
    *App-Specific Passwords*. This requires two-factor authentication. Use your Apple ID email as
    the username. Your normal Apple ID password will **not** work.
 3. A server with Docker and Docker Compose (e.g. Ubuntu 22.04/24.04).
+4. A running [Traefik](https://traefik.io) v2/v3 container with the Docker provider, attached to
+   a Docker network, and a DNS name pointing at the server (e.g. `scheduler.example.com`).
+   Without Traefik, see [Running without Traefik](#running-without-traefik).
 
 ### Deploy on Ubuntu with Docker
 
@@ -101,7 +104,7 @@ git clone <your-repo-url> autoscheduler && cd autoscheduler
 # 3. Configure
 cp .env.example .env
 cp config/config.example.yaml config/config.yaml
-nano .env                     # tokens and passwords
+nano .env                     # tokens, API key, hostname and Traefik settings
 nano config/config.yaml       # working hours, calendars, rules
 chmod 600 .env
 
@@ -122,6 +125,46 @@ first. When you are happy with the plan, set it to `false` and run `docker compo
 
 The SQLite database lives in the named volume `autoscheduler-data`, mounted at `/data`. The
 config directory is mounted read-only.
+
+### Traefik
+
+The compose file publishes no host port. The container joins your existing Traefik network,
+and Traefik routes `https://$AUTOSCHEDULER_HOST` to port 8080 inside the container. Match these
+`.env` values to your Traefik setup:
+
+| Variable | Default | Where to find it |
+|---|---|---|
+| `AUTOSCHEDULER_HOST` | (required) | The DNS name you pointed at the server. |
+| `TRAEFIK_NETWORK` | `traefik` | `docker inspect <traefik-container> --format '{{json .NetworkSettings.Networks}}'` |
+| `TRAEFIK_ENTRYPOINT` | `websecure` | `entryPoints` in Traefik's static config (the HTTPS one, often `websecure` or `https`). |
+| `TRAEFIK_CERTRESOLVER` | `letsencrypt` | `certificatesResolvers` in Traefik's static config. |
+
+If Traefik runs with `exposedByDefault=false`, the `traefik.enable=true` label already opts the
+container in. Check the route with:
+
+```bash
+curl https://scheduler.example.com/healthz
+curl -H "X-API-Key: $AUTOSCHEDULER_API_KEY" https://scheduler.example.com/status
+```
+
+The service is now reachable from the internet, so **set `AUTOSCHEDULER_API_KEY`**. Without it,
+anyone who knows the hostname can read your task titles and trigger runs; the service logs a
+warning at startup in that case. Prefer the `X-API-Key` header over `?key=`, because query
+strings end up in Traefik's access log. You can add more protection with your usual Traefik
+middlewares (IP allow-list, basic auth, forward auth), e.g.
+`traefik.http.routers.autoscheduler.middlewares=my-allowlist@file`.
+
+### Running without Traefik
+
+Remove the `networks:` and `labels:` sections from `docker-compose.yml` (and the top-level
+`networks:` block) and publish a free port on localhost instead:
+
+```yaml
+    ports:
+      - "127.0.0.1:8085:8080"
+```
+
+Bind it to `127.0.0.1` and reach it via SSH tunnel or Tailscale rather than exposing it directly.
 
 ### Updating
 
@@ -187,8 +230,9 @@ The most important settings:
 
 ## HTTP API
 
-The service listens on port 8080. The compose file binds it to `127.0.0.1` only. When
-`AUTOSCHEDULER_API_KEY` is set, send it as the `X-API-Key` header or the `?key=` parameter.
+The service listens on port 8080 inside the container; Traefik serves it at
+`https://$AUTOSCHEDULER_HOST`. When `AUTOSCHEDULER_API_KEY` is set, send it as the `X-API-Key`
+header or the `?key=` parameter.
 
 | Method & path | Purpose |
 |---|---|
@@ -201,8 +245,8 @@ The service listens on port 8080. The compose file binds it to `127.0.0.1` only.
 | `GET /runs` | Recent cycle history with warnings and errors. |
 | `GET /docs` | OpenAPI UI. |
 
-To reach the API from your phone, put it behind a reverse proxy (Caddy or Traefik) or use
-Tailscale. Don't expose port 8080 directly.
+Through Traefik the API is reachable from your phone, e.g. an iOS Shortcut can call
+`POST https://scheduler.example.com/run` with the `X-API-Key` header after you add tasks.
 
 ## Development
 

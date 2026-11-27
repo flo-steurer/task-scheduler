@@ -58,6 +58,11 @@ def cmd_serve(settings: Settings, db: Database, args: argparse.Namespace) -> int
 
     from .web.app import create_app
 
+    if not settings.server.api_key:
+        logging.getLogger(__name__).warning(
+            "AUTOSCHEDULER_API_KEY is not set: the HTTP API is unauthenticated. "
+            "Set it before exposing the service through a reverse proxy."
+        )
     try:
         uvicorn.run(
             create_app(service),
