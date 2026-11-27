@@ -1,11 +1,16 @@
-"""Deterministic placement of tasks into working time."""
+"""Deterministic placement of tasks into working time.
+
+New blocks can trade free working time for a better local-hour preference
+within a bounded search window. Valid existing blocks retain their times.
+"""
 
 from __future__ import annotations
 
 from collections import defaultdict
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
+from math import fsum
 from zoneinfo import ZoneInfo
 
 from ..config import WEEKDAYS, SchedulingConfig
@@ -65,6 +70,7 @@ class _RankedTask:
     score: float
     earliest: datetime
     deadline_end: datetime | None
+    today: date
 
 
 def _fits_split(remaining: int, cfg: SchedulingConfig) -> bool:
@@ -108,7 +114,24 @@ def _block_size(remaining: int, limit: int, splittable: bool, cfg: SchedulingCon
     return 0
 
 
-def _next_block(
+def _block_at(
+    start: datetime,
+    end: datetime,
+    ranked: _RankedTask,
+    remaining: int,
+    splittable: bool,
+    schedule: _Schedule,
+) -> Interval | None:
+    """Size a block at an aligned start inside a free interval."""
+    day = start.astimezone(schedule.tz).date()
+    if day in ranked.task.blocked_dates:
+        return None
+    limit = min(end - start, schedule.capacity(day)) // _MINUTE
+    size = _block_size(remaining, limit, splittable, schedule.cfg)
+    return Interval(start, start + size * _MINUTE) if size else None
+
+
+def _earliest_block(
     ranked: _RankedTask, remaining: int, splittable: bool, schedule: _Schedule
 ) -> Interval | None:
     for free in schedule.free:
@@ -119,14 +142,89 @@ def _next_block(
         )
         if start >= free.end:
             continue
-        day = start.astimezone(schedule.tz).date()
-        if day in ranked.task.blocked_dates:
-            continue
-        limit = min(free.end - start, schedule.capacity(day)) // _MINUTE
-        size = _block_size(remaining, limit, splittable, schedule.cfg)
-        if size:
-            return Interval(start, start + size * _MINUTE)
+        block = _block_at(start, free.end, ranked, remaining, splittable, schedule)
+        if block is not None:
+            return block
     return None
+
+
+def _preference_window_end(ranked: _RankedTask, day: date, schedule: _Schedule) -> datetime:
+    """Cap the search by the configured local-day shift and task urgency."""
+    last_day = day + timedelta(days=schedule.cfg.preference_max_shift_days)
+    for limit in (ranked.task.due_date, ranked.task.deadline):
+        if limit is not None and limit <= ranked.today:
+            return _midnight(day + _DAY, schedule.tz)
+        if limit is not None and day <= limit:
+            last_day = min(last_day, limit)
+    return _midnight(last_day + _DAY, schedule.tz)
+
+
+def _preference_candidates(
+    ranked: _RankedTask,
+    earliest: Interval,
+    remaining: int,
+    splittable: bool,
+    schedule: _Schedule,
+) -> Iterator[tuple[Interval, float]]:
+    """Yield feasible blocks and their free-time delay in chronological order."""
+    tz, cfg = schedule.tz, schedule.cfg
+    first_day = earliest.start.astimezone(tz).date()
+    window_end = _preference_window_end(ranked, first_day, schedule)
+    skipped = timedelta()
+    for free in schedule.free:
+        if free.end <= earliest.start:
+            continue
+        if free.start >= window_end:
+            break
+        start = max(free.start, earliest.start)
+        end = min(free.end, window_end)
+        candidate = _round_up(start, tz, cfg.granularity_minutes)
+        while candidate < end:
+            block = _block_at(candidate, end, ranked, remaining, splittable, schedule)
+            if block is not None:
+                day = candidate.astimezone(tz).date()
+                delay = (skipped + candidate - start) / _MINUTE
+                yield block, delay + 60 * (day - first_day).days
+            candidate = _round_up(candidate + _MINUTE, tz, cfg.granularity_minutes)
+        skipped += end - start
+
+
+def _preference_cost(
+    block: Interval, delay: float, preferences: tuple[float, ...], schedule: _Schedule
+) -> float:
+    """Weight local-hour preferences by elapsed minutes, including repeated hours."""
+    weighted = []
+    cursor = block.start
+    while cursor < block.end:
+        local = cursor.astimezone(schedule.tz)
+        end = min(block.end, cursor + (60 - local.minute) * _MINUTE)
+        if (end - _MINUTE).astimezone(schedule.tz).utcoffset() != local.utcoffset():
+            # An offset change can occur partway through a wall-clock hour.
+            end = cursor + _MINUTE
+        weighted.append(preferences[local.hour] * ((end - cursor) / _MINUTE))
+        cursor = end
+    return delay - schedule.cfg.preference_strength_minutes * fsum(weighted) / block.minutes
+
+
+def _next_block(
+    ranked: _RankedTask, remaining: int, splittable: bool, schedule: _Schedule
+) -> Interval | None:
+    earliest = _earliest_block(ranked, remaining, splittable, schedule)
+    preferences = ranked.task.hour_preference
+    if (
+        earliest is None
+        or preferences is None
+        or not schedule.cfg.preference_strength_minutes
+        or ranked.task.fixed_start is not None
+    ):
+        return earliest
+    best = earliest
+    best_cost = _preference_cost(earliest, 0, preferences, schedule)
+    for candidate, delay in _preference_candidates(ranked, earliest, remaining, splittable, schedule):
+        cost = _preference_cost(candidate, delay, preferences, schedule)
+        if cost < best_cost:
+            best, best_cost = candidate, cost
+    return best
 
 
 def _reuse_blocks(
@@ -284,6 +382,7 @@ def plan(
                 score_task(task, today, cfg),
                 max(start, _utc(task.earliest_start)) if task.earliest_start else start,
                 _midnight(task.deadline + _DAY, tz) if task.deadline else None,
+                today,
             )
             for task in tasks
             if task.duration_minutes > 0
