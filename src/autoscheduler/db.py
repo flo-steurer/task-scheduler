@@ -1,0 +1,379 @@
+"""SQLite persistence (SQLAlchemy 2.x).
+
+Tables
+------
+* ``tasks``       – local mirror of Todoist tasks (source of truth stays Todoist)
+* ``projects``    – Todoist project id -> name (for include/exclude filters)
+* ``blocks``      – every calendar block the scheduler created, with what it last wrote
+* ``kv``          – small key/value store (Todoist sync token, timestamps …)
+* ``runs``        – history of scheduling cycles
+* ``feedback``    – user behaviour signals (manual moves, deletions, completions, misses)
+                    kept for future preference learning / duration estimation
+"""
+
+from __future__ import annotations
+
+import json
+from collections.abc import Iterable, Iterator
+from contextlib import contextmanager
+from datetime import UTC, date, datetime
+from pathlib import Path
+from typing import Any
+
+from sqlalchemy import (
+    JSON,
+    Boolean,
+    DateTime,
+    ForeignKey,
+    Integer,
+    String,
+    Text,
+    TypeDecorator,
+    UniqueConstraint,
+    create_engine,
+    event,
+    select,
+)
+from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column, sessionmaker
+from sqlalchemy.pool import StaticPool
+
+from .domain import ACTIVE_BLOCK_STATUSES, BlockStatus, Interval, TodoistTask
+
+
+def utcnow() -> datetime:
+    return datetime.now(UTC)
+
+
+class UTCDateTime(TypeDecorator):
+    """Store aware datetimes as naive UTC; always return aware UTC datetimes."""
+
+    impl = DateTime
+    cache_ok = True
+
+    def process_bind_param(self, value: datetime | None, dialect: Any) -> datetime | None:
+        if value is None:
+            return None
+        if value.tzinfo is None:
+            raise ValueError("naive datetime passed to UTCDateTime column")
+        return value.astimezone(UTC).replace(tzinfo=None)
+
+    def process_result_value(self, value: datetime | None, dialect: Any) -> datetime | None:
+        return None if value is None else value.replace(tzinfo=UTC)
+
+
+class Base(DeclarativeBase):
+    pass
+
+
+class TaskRow(Base):
+    __tablename__ = "tasks"
+
+    id: Mapped[str] = mapped_column(String, primary_key=True)
+    data: Mapped[dict] = mapped_column(JSON)  # serialised TodoistTask
+    is_open: Mapped[bool] = mapped_column(Boolean, index=True)
+    # Scheduler-side state:
+    suspended_hash: Mapped[str | None] = mapped_column(String, nullable=True)
+    """When set, auto-scheduling is suspended until the task's content hash differs."""
+    skip_dates: Mapped[list] = mapped_column(JSON, default=list)  # ISO local dates to avoid
+    first_seen: Mapped[datetime] = mapped_column(UTCDateTime, default=utcnow)
+    last_synced: Mapped[datetime] = mapped_column(UTCDateTime, default=utcnow, onupdate=utcnow)
+
+
+class ProjectRow(Base):
+    __tablename__ = "projects"
+
+    id: Mapped[str] = mapped_column(String, primary_key=True)
+    name: Mapped[str] = mapped_column(String)
+    is_deleted: Mapped[bool] = mapped_column(Boolean, default=False)
+
+
+class BlockRow(Base):
+    __tablename__ = "blocks"
+    __table_args__ = (UniqueConstraint("uid", name="uq_blocks_uid"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    task_id: Mapped[str] = mapped_column(String, index=True)
+    chunk_index: Mapped[int] = mapped_column(Integer, default=0)
+    uid: Mapped[str] = mapped_column(String)
+    href: Mapped[str | None] = mapped_column(String, nullable=True)
+    etag: Mapped[str | None] = mapped_column(String, nullable=True)
+    start: Mapped[datetime] = mapped_column(UTCDateTime)  # current time on the server
+    end: Mapped[datetime] = mapped_column(UTCDateTime)
+    written_start: Mapped[datetime] = mapped_column(UTCDateTime)  # what *we* last wrote
+    written_end: Mapped[datetime] = mapped_column(UTCDateTime)
+    status: Mapped[str] = mapped_column(String, index=True, default=BlockStatus.PLANNED)
+    content_hash: Mapped[str | None] = mapped_column(String, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime, default=utcnow)
+    updated_at: Mapped[datetime] = mapped_column(UTCDateTime, default=utcnow, onupdate=utcnow)
+
+    @property
+    def interval(self) -> Interval:
+        return Interval(self.start, self.end)
+
+    @property
+    def written_interval(self) -> Interval:
+        return Interval(self.written_start, self.written_end)
+
+
+class KVRow(Base):
+    __tablename__ = "kv"
+
+    key: Mapped[str] = mapped_column(String, primary_key=True)
+    value: Mapped[str] = mapped_column(Text)
+
+
+class RunRow(Base):
+    __tablename__ = "runs"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    started_at: Mapped[datetime] = mapped_column(UTCDateTime, default=utcnow)
+    finished_at: Mapped[datetime | None] = mapped_column(UTCDateTime, nullable=True)
+    status: Mapped[str] = mapped_column(String, default="running")  # running|ok|error
+    trigger: Mapped[str] = mapped_column(String, default="timer")
+    dry_run: Mapped[bool] = mapped_column(Boolean, default=False)
+    summary: Mapped[dict] = mapped_column(JSON, default=dict)
+    error: Mapped[str | None] = mapped_column(Text, nullable=True)
+
+
+class FeedbackRow(Base):
+    __tablename__ = "feedback"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    at: Mapped[datetime] = mapped_column(UTCDateTime, default=utcnow, index=True)
+    kind: Mapped[str] = mapped_column(String, index=True)  # see FeedbackKind in learning
+    task_id: Mapped[str] = mapped_column(String, index=True)
+    block_id: Mapped[int | None] = mapped_column(ForeignKey("blocks.id"), nullable=True)
+    data: Mapped[dict] = mapped_column(JSON, default=dict)
+
+
+# --------------------------------------------------------------------------------------
+# Task (de)serialisation
+# --------------------------------------------------------------------------------------
+
+
+def _ser(value: Any) -> Any:
+    if isinstance(value, datetime):
+        return value.isoformat()
+    if isinstance(value, date):
+        return value.isoformat()
+    return value
+
+
+def task_to_json(task: TodoistTask) -> dict:
+    return {name: _ser(getattr(task, name)) for name in TodoistTask.__slots__}  # type: ignore[attr-defined]
+
+
+_DATE_FIELDS = {"due_date", "deadline"}
+_DATETIME_FIELDS = {"due_datetime", "added_at", "updated_at", "completed_at"}
+
+
+def task_from_json(data: dict) -> TodoistTask:
+    kwargs = {}
+    for name in TodoistTask.__slots__:  # type: ignore[attr-defined]
+        if name not in data:
+            continue
+        value = data[name]
+        if value is not None and name in _DATE_FIELDS:
+            value = date.fromisoformat(value)
+        elif value is not None and name in _DATETIME_FIELDS:
+            value = datetime.fromisoformat(value)
+        kwargs[name] = value
+    return TodoistTask(**kwargs)
+
+
+# --------------------------------------------------------------------------------------
+# Repository
+# --------------------------------------------------------------------------------------
+
+
+class Database:
+    def __init__(self, path: str | Path) -> None:
+        path = str(path)
+        if path != ":memory:":
+            Path(path).parent.mkdir(parents=True, exist_ok=True)
+        if path == ":memory:":
+            self.engine = create_engine(
+                "sqlite://", poolclass=StaticPool, connect_args={"check_same_thread": False}
+            )
+        else:
+            self.engine = create_engine(
+                f"sqlite:///{path}", connect_args={"check_same_thread": False}
+            )
+
+        @event.listens_for(self.engine, "connect")
+        def _pragmas(dbapi_conn: Any, _record: Any) -> None:  # pragma: no cover - trivial
+            cur = dbapi_conn.cursor()
+            cur.execute("PRAGMA journal_mode=WAL")
+            cur.execute("PRAGMA foreign_keys=ON")
+            cur.close()
+
+        Base.metadata.create_all(self.engine)
+        self._sessions = sessionmaker(self.engine, expire_on_commit=False)
+
+    @contextmanager
+    def session(self) -> Iterator[Session]:
+        with self._sessions() as session:
+            try:
+                yield session
+                session.commit()
+            except BaseException:
+                session.rollback()
+                raise
+
+    # ---- kv -----------------------------------------------------------------------
+    def get_kv(self, key: str, default: str | None = None) -> str | None:
+        with self.session() as s:
+            row = s.get(KVRow, key)
+            return row.value if row else default
+
+    def set_kv(self, key: str, value: str) -> None:
+        with self.session() as s:
+            s.merge(KVRow(key=key, value=value))
+
+    # ---- tasks --------------------------------------------------------------------
+    def upsert_tasks(self, tasks: Iterable[TodoistTask]) -> None:
+        with self.session() as s:
+            for task in tasks:
+                row = s.get(TaskRow, task.id)
+                if row is None:
+                    row = TaskRow(id=task.id, skip_dates=[])
+                    s.add(row)
+                row.data = task_to_json(task)
+                row.is_open = task.is_open
+
+    def get_task(self, task_id: str) -> TodoistTask | None:
+        with self.session() as s:
+            row = s.get(TaskRow, task_id)
+            return task_from_json(row.data) if row else None
+
+    def all_tasks(self, open_only: bool = False) -> list[TodoistTask]:
+        with self.session() as s:
+            stmt = select(TaskRow)
+            if open_only:
+                stmt = stmt.where(TaskRow.is_open.is_(True))
+            return [task_from_json(r.data) for r in s.scalars(stmt)]
+
+    def task_state(self, task_id: str) -> tuple[str | None, list[str]]:
+        """Return (suspended_hash, skip_dates) for a task."""
+        with self.session() as s:
+            row = s.get(TaskRow, task_id)
+            if row is None:
+                return None, []
+            return row.suspended_hash, list(row.skip_dates or [])
+
+    def set_task_state(
+        self,
+        task_id: str,
+        *,
+        suspended_hash: str | None | type[...] = ...,
+        skip_dates: list[str] | None = None,
+    ) -> None:
+        with self.session() as s:
+            row = s.get(TaskRow, task_id)
+            if row is None:
+                return
+            if suspended_hash is not ...:
+                row.suspended_hash = suspended_hash  # type: ignore[assignment]
+            if skip_dates is not None:
+                row.skip_dates = sorted(set(skip_dates))
+
+    def mark_missing_tasks_deleted(self, seen_ids: set[str]) -> list[str]:
+        """After a full sync: tasks we know as open but Todoist no longer returns."""
+        gone = []
+        with self.session() as s:
+            for row in s.scalars(select(TaskRow).where(TaskRow.is_open.is_(True))):
+                if row.id not in seen_ids:
+                    data = dict(row.data)
+                    data["is_deleted"] = True
+                    row.data = data
+                    row.is_open = False
+                    gone.append(row.id)
+        return gone
+
+    # ---- projects -----------------------------------------------------------------
+    def upsert_projects(self, projects: Iterable[tuple[str, str, bool]]) -> None:
+        with self.session() as s:
+            for pid, name, deleted in projects:
+                s.merge(ProjectRow(id=pid, name=name, is_deleted=deleted))
+
+    def project_names(self) -> dict[str, str]:
+        with self.session() as s:
+            return {r.id: r.name for r in s.scalars(select(ProjectRow))}
+
+    # ---- blocks -------------------------------------------------------------------
+    def blocks(
+        self,
+        *,
+        statuses: Iterable[str] | None = None,
+        task_id: str | None = None,
+    ) -> list[BlockRow]:
+        with self.session() as s:
+            stmt = select(BlockRow)
+            if statuses is not None:
+                stmt = stmt.where(BlockRow.status.in_([str(x) for x in statuses]))
+            if task_id is not None:
+                stmt = stmt.where(BlockRow.task_id == task_id)
+            return list(s.scalars(stmt.order_by(BlockRow.start)))
+
+    def active_blocks(self) -> list[BlockRow]:
+        return self.blocks(statuses=ACTIVE_BLOCK_STATUSES)
+
+    def block_by_uid(self, uid: str) -> BlockRow | None:
+        with self.session() as s:
+            return s.scalars(select(BlockRow).where(BlockRow.uid == uid)).first()
+
+    def add_block(self, block: BlockRow) -> BlockRow:
+        with self.session() as s:
+            s.add(block)
+            s.flush()
+            return block
+
+    def update_block(self, block_id: int, **fields: Any) -> None:
+        with self.session() as s:
+            row = s.get(BlockRow, block_id)
+            if row is None:
+                raise KeyError(block_id)
+            for key, value in fields.items():
+                setattr(row, key, value)
+
+    # ---- runs & feedback ------------------------------------------------------------
+    def start_run(self, trigger: str, dry_run: bool) -> int:
+        with self.session() as s:
+            run = RunRow(trigger=trigger, dry_run=dry_run, summary={})
+            s.add(run)
+            s.flush()
+            return run.id
+
+    def finish_run(self, run_id: int, status: str, summary: dict, error: str | None = None) -> None:
+        with self.session() as s:
+            run = s.get(RunRow, run_id)
+            if run is None:
+                return
+            run.status = status
+            run.summary = json.loads(json.dumps(summary, default=str))
+            run.error = error
+            run.finished_at = utcnow()
+
+    def recent_runs(self, limit: int = 20) -> list[RunRow]:
+        with self.session() as s:
+            return list(s.scalars(select(RunRow).order_by(RunRow.id.desc()).limit(limit)))
+
+    def add_feedback(
+        self, kind: str, task_id: str, block_id: int | None = None, **data: Any
+    ) -> None:
+        with self.session() as s:
+            s.add(
+                FeedbackRow(
+                    kind=kind,
+                    task_id=task_id,
+                    block_id=block_id,
+                    data=json.loads(json.dumps(data, default=str)),
+                )
+            )
+
+    def feedback(self, kind: str | None = None, limit: int = 500) -> list[FeedbackRow]:
+        with self.session() as s:
+            stmt = select(FeedbackRow).order_by(FeedbackRow.id.desc()).limit(limit)
+            if kind:
+                stmt = stmt.where(FeedbackRow.kind == kind)
+            return list(s.scalars(stmt))

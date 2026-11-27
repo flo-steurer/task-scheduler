@@ -1,0 +1,49 @@
+[build-system]
+requires = ["hatchling>=1.25"]
+build-backend = "hatchling.build"
+
+[project]
+name = "autoscheduler"
+version = "0.1.0"
+description = "Self-hosted intelligent scheduler that plans Todoist tasks into free iCloud Calendar slots."
+readme = "README.md"
+requires-python = ">=3.12"
+license = { text = "MIT" }
+dependencies = [
+  "httpx>=0.27,<1",
+  "caldav>=2.0,<4",
+  "icalendar>=6.0,<8",
+  "recurring-ical-events>=3.0",
+  "pydantic>=2.7,<3",
+  "pyyaml>=6.0",
+  "sqlalchemy>=2.0,<3",
+  "fastapi>=0.110",
+  "uvicorn[standard]>=0.29",
+  "tzdata>=2024.1",
+]
+
+[project.optional-dependencies]
+dev = [
+  "pytest>=8",
+  "respx>=0.21",
+  "ruff>=0.6",
+]
+
+[project.scripts]
+autoscheduler = "autoscheduler.__main__:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/autoscheduler"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
+addopts = "-q"
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP", "SIM"]
+ignore = ["E501"]
