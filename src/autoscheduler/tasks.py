@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from dataclasses import dataclass
 from datetime import date, datetime, time
+from decimal import Decimal
 from zoneinfo import ZoneInfo
 
 from .config import DueDateMode, Settings
@@ -13,6 +15,22 @@ from .domain import EventDraft, Interval, PlannableTask, TodoistTask
 from .estimation import Estimate
 
 PRIORITY_LABELS = {4: "P1", 3: "P2", 2: "P3", 1: "P4"}
+
+
+_REMAINING_HINT = re.compile(
+    r"\b(?:rest|left|remaining|noch)\s+(?P<number>\d+(?:[.,]\d+)?)\s*"
+    r"(?:(?P<hours>h|hrs?|hours?|std|stunden?)|m|mins?|minutes?|minuten)\b",
+    re.IGNORECASE,
+)
+
+
+def remaining_hint(task: TodoistTask) -> int | None:
+    """Read the first remaining-time hint in the title, then the description."""
+    for text in (task.content, task.description):
+        if match := _REMAINING_HINT.search(text):
+            amount = Decimal(match["number"].replace(",", "."))
+            return round(amount * 60 if match["hours"] else amount)
+    return None
 
 
 def task_hash(task: TodoistTask, ignore_labels: set[str] | None = None) -> str:
@@ -134,6 +152,7 @@ def event_text(
     chunk_index: int,
     chunk_count: int,
     extra: str | None = None,
+    remaining_note: str | None = None,
 ) -> tuple[str, str]:
     """Return (summary, description) for a calendar block."""
     summary = task.content.strip() or "(untitled task)"
@@ -155,6 +174,8 @@ def event_text(
         if estimate.category:
             line += f" · {estimate.category}"
         lines.append(line)
+    if remaining_note:
+        lines.append(remaining_note)
     if task.description.strip():
         desc = task.description.strip()
         lines += ["", desc[:2000] + ("…" if len(desc) > 2000 else "")]
@@ -177,6 +198,7 @@ def make_draft(
     project_name: str | None,
     estimate: Estimate | None,
     extra: str | None = None,
+    remaining_note: str | None = None,
 ) -> EventDraft:
     summary, description = event_text(
         task,
@@ -185,6 +207,7 @@ def make_draft(
         chunk_index=chunk_index,
         chunk_count=chunk_count,
         extra=extra,
+        remaining_note=remaining_note,
     )
     digest = hashlib.sha256(f"{summary}\x00{description}\x00{task.url}".encode()).hexdigest()[:16]
     return EventDraft(

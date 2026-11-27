@@ -12,6 +12,7 @@ Tables
 * ``ai_estimates`` – cached AI duration/category per task version (one model call per change)
 * ``task_estimates`` – the estimate last used for each task (base + learned adjustment), so
                     completions can be compared with what was planned
+* ``task_progress`` – the latest reported remaining minutes and when they were first seen
 """
 
 from __future__ import annotations
@@ -38,6 +39,7 @@ from sqlalchemy import (
     event,
     select,
 )
+from sqlalchemy.dialects.sqlite import insert
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column, sessionmaker
 from sqlalchemy.pool import StaticPool
 
@@ -148,6 +150,14 @@ class TaskEstimateRow(Base):
     adjustment: Mapped[float | None] = mapped_column(Float, nullable=True)
     category: Mapped[str | None] = mapped_column(String, nullable=True)
     updated_at: Mapped[datetime] = mapped_column(UTCDateTime, default=utcnow)
+
+
+class TaskProgressRow(Base):
+    __tablename__ = "task_progress"
+
+    task_id: Mapped[str] = mapped_column(String, primary_key=True)
+    reported_minutes: Mapped[int] = mapped_column(Integer)
+    reported_at: Mapped[datetime] = mapped_column(UTCDateTime)
 
 
 class RunRow(Base):
@@ -305,6 +315,32 @@ class Database:
             if skip_dates is not None:
                 row.skip_dates = sorted(set(skip_dates))
 
+    def sync_task_progress(
+        self, task_id: str, minutes: int | None, now: datetime
+    ) -> datetime | None:
+        """Keep the first timestamp for an unchanged remaining-time report."""
+        with self.session() as s:
+            row = s.get(TaskProgressRow, task_id)
+            if minutes is None:
+                if row is not None:
+                    s.delete(row)
+                return None
+            if row is not None and row.reported_minutes == minutes:
+                return row.reported_at
+
+            stmt = insert(TaskProgressRow).values(
+                task_id=task_id, reported_minutes=minutes, reported_at=now
+            )
+            return s.scalar(
+                stmt.on_conflict_do_update(
+                    index_elements=[TaskProgressRow.task_id],
+                    set_={"reported_minutes": minutes, "reported_at": now},
+                    where=TaskProgressRow.reported_minutes != minutes,
+                ).returning(TaskProgressRow.reported_at)
+            ) or s.scalar(
+                select(TaskProgressRow.reported_at).where(TaskProgressRow.task_id == task_id)
+            )
+
     def mark_missing_tasks_deleted(self, seen_ids: set[str]) -> list[str]:
         """After a full sync: tasks we know as open but Todoist no longer returns."""
         gone = []
@@ -334,6 +370,7 @@ class Database:
         *,
         statuses: Iterable[str] | None = None,
         task_id: str | None = None,
+        start_at: datetime | None = None,
     ) -> list[BlockRow]:
         with self.session() as s:
             stmt = select(BlockRow)
@@ -341,6 +378,8 @@ class Database:
                 stmt = stmt.where(BlockRow.status.in_([str(x) for x in statuses]))
             if task_id is not None:
                 stmt = stmt.where(BlockRow.task_id == task_id)
+            if start_at is not None:
+                stmt = stmt.where(BlockRow.start >= start_at)
             return list(s.scalars(stmt.order_by(BlockRow.start)))
 
     def active_blocks(self) -> list[BlockRow]:

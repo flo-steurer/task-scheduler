@@ -225,6 +225,8 @@ class SchedulingConfig(_Model):
     keep_past_blocks: bool = True  # leave past/missed blocks in the calendar as history
     # A block that ended less than this long ago still counts as "work done" while the user
     # catches up on ticking off the task; only afterwards is it treated as missed.
+    missed_block_credit: float = Field(0.5, ge=0, le=1)
+    max_missed_credit_fraction: float = Field(0.5, ge=0, le=1)
     missed_grace_minutes: int = Field(60, ge=0)
     stable_replanning: bool = True  # keep existing valid blocks instead of reshuffling
     # Time preferences (PlannableTask.hour_preference): how many minutes of delay a fully

@@ -11,6 +11,7 @@ from collections import defaultdict
 from collections.abc import Callable
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, date, datetime, time, timedelta
+from math import ceil
 
 from . import engine
 from .ai import Extensions, FeedbackKind, build_extensions
@@ -19,6 +20,7 @@ from .calendar.filters import ignore_reason
 from .config import DeletedEventPolicy, ManualMovePolicy, Settings, WriteBackMode
 from .db import BlockRow, Database, TaskEstimateRow
 from .domain import (
+    ACTIVE_BLOCK_STATUSES,
     BlockStatus,
     BusyEvent,
     ExistingBlock,
@@ -40,12 +42,20 @@ from .ports import (
     TaskSource,
     TodoistSyncResult,
 )
-from .tasks import build_plannable, check_eligibility, make_draft, task_hash
+from .tasks import (
+    build_plannable,
+    check_eligibility,
+    local_midnight,
+    make_draft,
+    remaining_hint,
+    task_hash,
+)
 
 log = logging.getLogger(__name__)
 
 # Blocks this long before a completion count as work on the task (spill-over sessions).
 OBSERVATION_WINDOW = timedelta(hours=72)
+MISSED_CREDIT_WINDOW = timedelta(days=14)
 
 KV_SYNC_TOKEN = "todoist.sync_token"
 KV_LAST_FULL_SYNC = "todoist.last_full_sync"
@@ -123,6 +133,7 @@ class Reconciler:
         self.feeds = feeds
         self.ai = ai
         self._projects: dict[str, str] = {}
+        self._remaining_notes: dict[str, str] = {}
         self._estimate_rows: dict[str, TaskEstimateRow] = {}
         self.last_model: LearnedModel | None = None
         self.estimators = estimators or default_chain(settings.scheduling)
@@ -466,8 +477,11 @@ class Reconciler:
             if block.status == BlockStatus.LOCKED or block.start <= now:
                 committed[block.task_id] += block.interval.minutes
 
-        candidates: list[tuple[TodoistTask, list[str]]] = []
+        self._remaining_notes.clear()
+        candidates: list[tuple[TodoistTask, list[str], int | None, datetime | None]] = []
         for task in self.db.all_tasks(open_only=True):
+            reported = remaining_hint(task)
+            reported_at = self.db.sync_task_progress(task.id, reported, now)
             if not check_eligibility(task, self.settings, projects, user_id, today).eligible:
                 continue
             suspended, skip_dates = self.db.task_state(task.id)
@@ -475,10 +489,10 @@ class Reconciler:
                 if suspended == self._task_hash(task):
                     continue
                 self.db.set_task_state(task.id, suspended_hash=None)  # task changed → resume
-            candidates.append((task, skip_dates))
+            candidates.append((task, skip_dates, reported, reported_at))
 
         if self.ai is not None:
-            report.warnings.extend(self.ai.refresh([t for t, _ in candidates], projects))
+            report.warnings.extend(self.ai.refresh([t for t, *_ in candidates], projects))
 
         model = self.learned_model(now)
         self.last_model = model
@@ -488,7 +502,7 @@ class Reconciler:
         estimate_rows: list[TaskEstimateRow] = []
         out: list[PlannableTask] = []
         estimates: dict[str, Estimate] = {}
-        for task, skip_dates in candidates:
+        for task, skip_dates, reported, reported_at in candidates:
             base = learned.base(task)
             estimate = learned.estimate(task)
             estimates[task.id] = estimate
@@ -503,7 +517,9 @@ class Reconciler:
                     category=context.category,
                 )
             )
-            remaining = estimate.minutes - committed.get(task.id, 0)
+            remaining = self._remaining_minutes(
+                task, estimate.minutes, committed[task.id], reported, reported_at, now
+            )
             if remaining <= 0:
                 continue
             blocked = {d for d in (date.fromisoformat(x) for x in skip_dates) if d >= today}
@@ -518,6 +534,53 @@ class Reconciler:
         self.db.save_task_estimates(estimate_rows)
         report.eligible_tasks = len(out)
         return out, estimates
+
+    def _remaining_minutes(
+        self,
+        task: TodoistTask,
+        estimate: int,
+        committed: int,
+        reported: int | None,
+        reported_at: datetime | None,
+        now: datetime,
+    ) -> int:
+        sched = self.settings.scheduling
+        credit_start = now - MISSED_CREDIT_WINDOW
+        if task.due_is_recurring and task.due_date:
+            credit_start = max(credit_start, local_midnight(task.due_date, self.tz))
+        if reported_at is not None:
+            credit_start = max(credit_start, reported_at)
+            committed = sum(
+                block.interval.minutes
+                for block in self.db.blocks(
+                    task_id=task.id,
+                    statuses=(*ACTIVE_BLOCK_STATUSES, BlockStatus.DONE),
+                    start_at=reported_at,
+                )
+                if block.start <= now or block.status == BlockStatus.LOCKED
+            )
+
+        missed_minutes = 0
+        if sched.missed_block_credit and sched.max_missed_credit_fraction:
+            missed_minutes = sum(
+                block.interval.minutes
+                for block in self.db.blocks(
+                    task_id=task.id, statuses=(BlockStatus.MISSED,), start_at=credit_start
+                )
+                if block.start < now
+            )
+        credit = min(
+            missed_minutes * sched.missed_block_credit,
+            estimate * sched.max_missed_credit_fraction,
+        )
+        budget = estimate if reported is None else reported
+        remaining = max(0, ceil(budget - committed - credit))
+        if reported is not None or credit:
+            if remaining:
+                remaining = max(remaining, sched.min_block_minutes)
+            reason = "reported" if reported is not None else "after missed blocks"
+            self._remaining_notes[task.id] = f"Remaining: {remaining} min ({reason})"
+        return remaining
 
     def _block_inputs(
         self, now: datetime, horizon_end: datetime
@@ -615,6 +678,7 @@ class Reconciler:
             project_name=projects.get(task.project_id or ""),
             estimate=estimates.get(task.id),
             extra=extra,
+            remaining_note=self._remaining_notes.get(task.id),
         )
 
     def _create_event(self, task, interval, index, count, projects, estimates, report, dry):
