@@ -132,6 +132,42 @@ Mon 30.11.2026
   · 08:00–21:00       194.024 VU Verteilte Systeme  [TU Wien]   (ignored: longer than 8 h)
 ```
 
+### AI duration estimates
+
+Most tasks have no duration in Todoist, so without help they all get
+`default_duration_minutes`. With `ai.enabled`, a model estimates each task's duration and
+category (focus, admin, communication, errand, chore, quick):
+
+* Each task is estimated **once per content change** (title, description, project, labels) and
+  cached in the database. Rescheduling or changing the due date doesn't trigger a new call.
+* New and changed tasks are sent together in one call per cycle (up to 25 per call).
+* Explicit values still win: a Todoist duration, a `(45m)` title hint, or a `label_durations`
+  entry is used instead of the AI estimate.
+* The calendar event shows `Estimated duration: 45 min (AI estimate) · focus`.
+* If the model is unavailable, the task gets the default duration, `/status` shows a warning,
+  and retries back off from 5 minutes up to 2 hours.
+
+It runs through the **Claude Code CLI**, which is included in the Docker image, so a Claude Pro
+or Max subscription works without buying API credits:
+
+1. On a machine where Claude Code is logged in to your subscription, run `claude setup-token`
+   and copy the token (valid for one year).
+2. In `.env`: `CLAUDE_CODE_OAUTH_TOKEN=<token>` and `AUTOSCHEDULER_AI_ENABLED=true`.
+3. `docker compose up -d`, then `docker compose run --rm autoscheduler check` estimates two
+   sample tasks to confirm it works.
+
+Usage counts against your subscription's limits. It's small, since the default model is Claude
+Haiku with low effort and each task is estimated once. An Anthropic API key
+(`ANTHROPIC_API_KEY`) works instead of the token.
+
+The CLI adds about 550 MB to the image. If you don't use AI, build without it:
+`docker compose build --build-arg INSTALL_CLAUDE_CODE=false`.
+
+**Privacy:** task titles, the first 500 characters of descriptions
+(`ai.send_descriptions: false` turns that off), project names and labels are sent to Anthropic.
+Calendar events are not. The CLI runs with all tools disabled and without the scheduler's other
+secrets in its environment.
+
 ## Installation
 
 ### Prerequisites
@@ -281,6 +317,7 @@ The most important settings:
 | `calendar.busy_calendars` | all | Which calendars block time. `ignore_calendars` excludes some. |
 | `calendar.ics_feeds` | – | Subscription URLs that block time. See [Which calendar events block time](#which-calendar-events-block-time). |
 | `calendar.ignore_event_titles`, `ignore_events_longer_than_hours`, `calendar_rules` | – | Events that should not block time. |
+| `ai.enabled`, `ai.model`, `ai.user_context` | `false`, `haiku`, – | [AI duration estimates](#ai-duration-estimates). |
 | `calendar.target_calendar` | `Todoist Schedule` | Calendar owned by the scheduler. Don't put important events there. |
 | `todoist.include_undated` | `false` | Also schedule tasks without due date and deadline. |
 | `todoist.max_days_until_due` | 14 | Skip tasks due further ahead than this. `null` = no limit. |
@@ -338,9 +375,8 @@ src/autoscheduler/
 
 ## Roadmap
 
-* **AI duration estimation**: implement `estimation.DurationEstimator` with an LLM and insert it
-  into the chain (`ai.build_extensions`). Correct the estimates using the `feedback` table
-  (actual completion vs. planned).
+* **Learning from behaviour**: correct AI estimates from actual completions and misses
+  (`feedback` table), and prefer the hours you drag tasks to, per category.
 * **Task preparation**: `ai.TaskPreparer` adds checklists and context to the event description.
 * **Task breakdown**: `ai.TaskBreakdown` proposes Todoist subtasks for large or vague tasks.
 * **Preference learning**: `ai.PreferenceLearner` turns manual moves into preferred hours per

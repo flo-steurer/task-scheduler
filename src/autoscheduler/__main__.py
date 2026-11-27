@@ -164,7 +164,31 @@ def cmd_check(settings: Settings, db: Database, args: argparse.Namespace) -> int
                 print(f"✘ Feed {feed.name!r}: {reader.warnings[0]}")
             else:
                 print(f"✔ Feed {feed.name!r}: {count} events over the next 7 days")
+    if settings.ai.enabled:
+        ok = _check_ai(settings) and ok
     return 0 if ok else 1
+
+
+def _check_ai(settings: Settings) -> bool:
+    """Estimate two sample tasks to verify the model connection and credentials."""
+    from .ai.claude_code import ClaudeCodeLLM, LLMError
+    from .ai.estimates import SCHEMA, SYSTEM_PROMPT
+
+    llm = ClaudeCodeLLM(settings.ai)
+    sample = (
+        '{"tasks":[{"id":"1","title":"Write a one-page summary of today\'s lecture"},'
+        '{"id":"2","title":"Take vitamin D"}]}'
+    )
+    try:
+        output = llm.complete(SYSTEM_PROMPT, sample, SCHEMA)
+    except LLMError as exc:
+        print(f"✘ AI ({llm.name}): {exc}")
+        return False
+    results = ", ".join(
+        f"{e.get('minutes')} min {e.get('category')}" for e in output.get("estimates", [])
+    )
+    print(f"✔ AI ({llm.name}): sample estimates: {results}")
+    return True
 
 
 def cmd_busy(settings: Settings, db: Database, args: argparse.Namespace) -> int:

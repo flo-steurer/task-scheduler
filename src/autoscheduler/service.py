@@ -9,9 +9,12 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 
+from .ai.claude_code import ClaudeCodeLLM
+from .ai.estimates import AIDurationEstimator, AIEstimateService
 from .calendar import CalDAVGateway, IcsFeedReader
 from .config import Settings
 from .db import Database
+from .estimation import default_chain
 from .ports import CalendarGateway, GatewayError, TaskSource
 from .reconcile import CycleReport, Reconciler
 from .todoist import TodoistClient
@@ -34,7 +37,14 @@ def build_reconciler(settings: Settings, db: Database) -> Reconciler:
         if settings.calendar.ics_feeds
         else None
     )
-    return Reconciler(settings, db, todoist, calendar, feeds=feeds)
+    estimators = default_chain(settings.scheduling)
+    ai = None
+    if settings.ai.enabled:
+        ai = AIEstimateService(db, ClaudeCodeLLM(settings.ai), settings.ai)
+        estimators.append(AIDurationEstimator(ai))
+    return Reconciler(
+        settings, db, todoist, calendar, estimators=estimators, feeds=feeds, ai=ai
+    )
 
 
 @dataclass

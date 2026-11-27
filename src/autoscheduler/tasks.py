@@ -146,7 +146,11 @@ def event_text(
     if task.due_string or task.due_date:
         lines.append(f"Due: {task.due_string or task.due_date}")
     if estimate:
-        lines.append(f"Estimated duration: {estimate.minutes} min ({estimate.source})")
+        source = "AI estimate" if estimate.source == "ai" else estimate.source
+        line = f"Estimated duration: {estimate.minutes} min ({source})"
+        if estimate.category:
+            line += f" · {estimate.category}"
+        lines.append(line)
     if task.description.strip():
         desc = task.description.strip()
         lines += ["", desc[:2000] + ("…" if len(desc) > 2000 else "")]

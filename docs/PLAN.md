@@ -141,5 +141,7 @@ Package layout (`src/autoscheduler`):
 2. Todoist client, CalDAV gateway, engine (parallel) ✔
 3. Reconciler + service loop + API + CLI ✔
 4. Docker, README, end-to-end tests with fakes ✔
-6. Next: first live run against a real account (dry run), tune defaults
-5. Later: webhooks trigger, AI estimator, preference learning, web UI
+5. First live run, Traefik deployment, ICS feeds and busy-event rules ✔
+6. AI duration + category estimates via Claude Code CLI (subscription token) ✔
+7. Next: learning from behaviour (estimate correction, preferred hours per category)
+8. Later: preparation notes, opt-in breakdown, webhooks trigger, web UI

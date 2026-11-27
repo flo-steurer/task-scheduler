@@ -9,6 +9,7 @@ Tables
 * ``runs``        – history of scheduling cycles
 * ``feedback``    – user behaviour signals (manual moves, deletions, completions, misses)
                     kept for future preference learning / duration estimation
+* ``ai_estimates`` – cached AI duration/category per task version (one model call per change)
 """
 
 from __future__ import annotations
@@ -24,6 +25,7 @@ from sqlalchemy import (
     JSON,
     Boolean,
     DateTime,
+    Float,
     ForeignKey,
     Integer,
     String,
@@ -120,6 +122,18 @@ class KVRow(Base):
 
     key: Mapped[str] = mapped_column(String, primary_key=True)
     value: Mapped[str] = mapped_column(Text)
+
+
+class AIEstimateRow(Base):
+    __tablename__ = "ai_estimates"
+
+    task_id: Mapped[str] = mapped_column(String, primary_key=True)
+    input_hash: Mapped[str] = mapped_column(String)  # hash of what was sent to the model
+    minutes: Mapped[int] = mapped_column(Integer)
+    category: Mapped[str] = mapped_column(String)
+    confidence: Mapped[float] = mapped_column(Float)
+    model: Mapped[str] = mapped_column(String)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime, default=utcnow)
 
 
 class RunRow(Base):
@@ -368,6 +382,23 @@ class Database:
                     task_id=task_id,
                     block_id=block_id,
                     data=json.loads(json.dumps(data, default=str)),
+                )
+            )
+
+    # ---- AI estimates -----------------------------------------------------------------
+    def ai_estimates(self) -> dict[str, AIEstimateRow]:
+        with self.session() as s:
+            return {row.task_id: row for row in s.scalars(select(AIEstimateRow))}
+
+    def save_ai_estimate(
+        self, task_id: str, input_hash: str, minutes: int, category: str,
+        confidence: float, model: str,
+    ) -> None:
+        with self.session() as s:
+            s.merge(
+                AIEstimateRow(
+                    task_id=task_id, input_hash=input_hash, minutes=minutes,
+                    category=category, confidence=confidence, model=model, created_at=utcnow(),
                 )
             )
 

@@ -14,6 +14,7 @@ from datetime import UTC, date, datetime, time, timedelta
 
 from . import engine
 from .ai import Extensions, FeedbackKind, build_extensions
+from .ai.estimates import AIEstimateService
 from .calendar.filters import ignore_reason
 from .config import DeletedEventPolicy, ManualMovePolicy, Settings, WriteBackMode
 from .db import BlockRow, Database
@@ -99,12 +100,14 @@ class Reconciler:
         extensions: Extensions | None = None,
         clock: Callable[[], datetime] = lambda: datetime.now(UTC),
         feeds: BusySource | None = None,
+        ai: AIEstimateService | None = None,
     ) -> None:
         self.settings = settings
         self.db = db
         self.todoist = todoist
         self.calendar = calendar
         self.feeds = feeds
+        self.ai = ai
         self.estimators = estimators or default_chain(settings.scheduling)
         self.ext = extensions or build_extensions(settings, self.estimators)
         self.clock = clock
@@ -365,8 +368,7 @@ class Reconciler:
             if block.status == BlockStatus.LOCKED or block.start <= now:
                 committed[block.task_id] += block.interval.minutes
 
-        out: list[PlannableTask] = []
-        estimates: dict[str, Estimate] = {}
+        candidates: list[tuple[TodoistTask, list[str]]] = []
         for task in self.db.all_tasks(open_only=True):
             if not check_eligibility(task, self.settings, projects, user_id, today).eligible:
                 continue
@@ -375,6 +377,14 @@ class Reconciler:
                 if suspended == self._task_hash(task):
                     continue
                 self.db.set_task_state(task.id, suspended_hash=None)  # task changed → resume
+            candidates.append((task, skip_dates))
+
+        if self.ai is not None:
+            report.warnings.extend(self.ai.refresh([t for t, _ in candidates], projects))
+
+        out: list[PlannableTask] = []
+        estimates: dict[str, Estimate] = {}
+        for task, skip_dates in candidates:
             estimate = self.estimators.estimate(task)
             estimates[task.id] = estimate
             remaining = estimate.minutes - committed.get(task.id, 0)

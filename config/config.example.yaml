@@ -89,4 +89,12 @@ server:
   # api_key: set AUTOSCHEDULER_API_KEY instead
 
 ai:
-  enabled: false                # reserved for future AI features
+  # AI duration estimates and task categories via the Claude Code CLI (bundled in the image).
+  # Auth: CLAUDE_CODE_OAUTH_TOKEN in .env (Claude Pro/Max subscription, `claude setup-token`)
+  # or ANTHROPIC_API_KEY. Task titles/descriptions are sent to Anthropic; calendars are not.
+  enabled: false
+  model: haiku                  # Claude Code model alias or full model name
+  effort: low
+  send_descriptions: true       # include the first 500 characters of task descriptions
+  user_context: ""              # optional, e.g. "University student; commute by bike"
+  max_tasks_per_cycle: 50

@@ -114,17 +114,10 @@ class Extensions:
 
 
 def build_extensions(settings: Settings, estimators: EstimatorChain) -> Extensions:
-    """Wire optional AI features. With ``ai.enabled: false`` everything is a no-op.
+    """Wire the optional extension points that are not implemented yet as no-ops.
 
-    To add an LLM duration estimator later::
-
-        estimators.insert(LLMDurationEstimator(settings.ai), index=1)
+    AI duration estimation is wired in ``service.build_reconciler`` (see ``ai.estimates``).
     """
-    if settings.ai.enabled and settings.ai.provider != "none":
-        # Placeholder: providers are not implemented yet. Fail loudly rather than silently.
-        raise NotImplementedError(
-            f"AI provider {settings.ai.provider!r} is not implemented yet; set ai.enabled: false"
-        )
     return Extensions(
         preparer=NoopPreparer(),
         breakdown=NoopBreakdown(),

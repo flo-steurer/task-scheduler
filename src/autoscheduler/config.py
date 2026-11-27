@@ -281,13 +281,28 @@ class ServerConfig(_Model):
     api_key: str = ""  # required for mutating endpoints when set
 
 
+class AIProvider(StrEnum):
+    # Claude Code CLI in print mode. Authenticates with CLAUDE_CODE_OAUTH_TOKEN (a Claude
+    # Pro/Max subscription token from `claude setup-token`) or ANTHROPIC_API_KEY.
+    CLAUDE_CODE = "claude_code"
+
+
 class AIConfig(_Model):
-    """Reserved for future AI features (duration estimation, breakdown, preparation)."""
+    """AI duration estimation and task categorisation (more features to come)."""
 
     enabled: bool = False
-    provider: str = "none"
-    model: str = ""
+    provider: AIProvider = AIProvider.CLAUDE_CODE
+    model: str = "haiku"  # Claude Code model alias or full model name
+    effort: str | None = "low"  # low | medium | high … ; None = model default
+    # Optional Anthropic API key; otherwise CLAUDE_CODE_OAUTH_TOKEN / ANTHROPIC_API_KEY env.
     api_key: str = ""
+    binary: str = "claude"
+    timeout_seconds: int = Field(120, ge=10)
+    batch_size: int = Field(25, ge=1, le=100)  # tasks per model call
+    max_tasks_per_cycle: int = Field(50, ge=1)  # bounds work (and usage) per cycle
+    send_descriptions: bool = True  # include task descriptions (first 500 chars) in prompts
+    # Optional background that improves estimates, e.g. "Student, slow reader, owns a car".
+    user_context: str = ""
 
 
 class Settings(_Model):
@@ -336,6 +351,7 @@ ENV_OVERRIDES: dict[str, tuple[str, ...]] = {
     "AUTOSCHEDULER_TIMEZONE": ("timezone",),
     "AUTOSCHEDULER_DRY_RUN": ("sync", "dry_run"),
     "AUTOSCHEDULER_LOG_LEVEL": ("log_level",),
+    "AUTOSCHEDULER_AI_ENABLED": ("ai", "enabled"),
 }
 
 DEFAULT_CONFIG_PATH = Path("/config/config.yaml")
