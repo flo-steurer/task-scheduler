@@ -101,7 +101,7 @@ class WriteBackMode(StrEnum):
 
 
 class TodoistConfig(_Model):
-    api_token: str = ""
+    api_token: str = Field(default="", repr=False)
     client_id: str = ""
     client_secret: str = Field(default="", repr=False)
     webhook_debounce_seconds: float = Field(5, ge=0, allow_inf_nan=False)
@@ -169,7 +169,7 @@ class EventFilter(_Model):
 class CalendarConfig(_Model):
     url: str = "https://caldav.icloud.com"
     username: str = ""
-    password: str = ""  # app-specific password
+    password: str = Field(default="", repr=False)  # app-specific password
     # Calendars whose events block time. Empty = all calendars except the target calendar.
     busy_calendars: list[str] = Field(default_factory=list)
     ignore_calendars: list[str] = Field(default_factory=list)
@@ -318,7 +318,7 @@ class ServerConfig(_Model):
     enabled: bool = True
     host: str = "0.0.0.0"
     port: int = 8080
-    api_key: str = ""  # required for mutating endpoints when set
+    api_key: str = Field(default="", repr=False)  # required for mutating endpoints when set
 
 
 class AIProvider(StrEnum):
@@ -335,7 +335,7 @@ class AIConfig(_Model):
     model: str = "haiku"  # Claude Code model alias or full model name
     effort: str | None = "low"  # low | medium | high … ; None = model default
     # Optional Anthropic API key; otherwise CLAUDE_CODE_OAUTH_TOKEN / ANTHROPIC_API_KEY env.
-    api_key: str = ""
+    api_key: str = Field(default="", repr=False)
     binary: str = "claude"
     timeout_seconds: int = Field(120, ge=10)
     batch_size: int = Field(25, ge=1, le=100)  # tasks per model call
