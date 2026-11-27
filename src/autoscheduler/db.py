@@ -10,6 +10,8 @@ Tables
 * ``feedback``    – user behaviour signals (manual moves, deletions, completions, misses)
                     kept for future preference learning / duration estimation
 * ``ai_estimates`` – cached AI duration/category per task version (one model call per change)
+* ``task_estimates`` – the estimate last used for each task (base + learned adjustment), so
+                    completions can be compared with what was planned
 """
 
 from __future__ import annotations
@@ -134,6 +136,18 @@ class AIEstimateRow(Base):
     confidence: Mapped[float] = mapped_column(Float)
     model: Mapped[str] = mapped_column(String)
     created_at: Mapped[datetime] = mapped_column(UTCDateTime, default=utcnow)
+
+
+class TaskEstimateRow(Base):
+    __tablename__ = "task_estimates"
+
+    task_id: Mapped[str] = mapped_column(String, primary_key=True)
+    base_minutes: Mapped[int] = mapped_column(Integer)  # before learned adjustment
+    base_source: Mapped[str] = mapped_column(String)
+    minutes: Mapped[int] = mapped_column(Integer)  # what was planned
+    adjustment: Mapped[float | None] = mapped_column(Float, nullable=True)
+    category: Mapped[str | None] = mapped_column(String, nullable=True)
+    updated_at: Mapped[datetime] = mapped_column(UTCDateTime, default=utcnow)
 
 
 class RunRow(Base):
@@ -401,6 +415,24 @@ class Database:
                     category=category, confidence=confidence, model=model, created_at=utcnow(),
                 )
             )
+
+    # ---- task estimates ---------------------------------------------------------------
+    def task_estimates(self) -> dict[str, TaskEstimateRow]:
+        with self.session() as s:
+            return {row.task_id: row for row in s.scalars(select(TaskEstimateRow))}
+
+    def save_task_estimates(self, rows: Iterable[TaskEstimateRow]) -> None:
+        """Upsert, touching only rows whose values changed."""
+        with self.session() as s:
+            for row in rows:
+                current = s.get(TaskEstimateRow, row.task_id)
+                values = (row.base_minutes, row.base_source, row.minutes, row.adjustment,
+                          row.category)
+                if current and values == (current.base_minutes, current.base_source,
+                                          current.minutes, current.adjustment, current.category):
+                    continue
+                row.updated_at = utcnow()
+                s.merge(row)
 
     def feedback(self, kind: str | None = None, limit: int = 500) -> list[FeedbackRow]:
         with self.session() as s:

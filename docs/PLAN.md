@@ -143,5 +143,5 @@ Package layout (`src/autoscheduler`):
 4. Docker, README, end-to-end tests with fakes ✔
 5. First live run, Traefik deployment, ICS feeds and busy-event rules ✔
 6. AI duration + category estimates via Claude Code CLI (subscription token) ✔
-7. Next: learning from behaviour (estimate correction, preferred hours per category)
+7. Learning from behaviour: duration factors and preferred hours per category/project/label ✔
 8. Later: preparation notes, opt-in breakdown, webhooks trigger, web UI

@@ -88,6 +88,7 @@ def build_plannable(
     settings: Settings,
     now: datetime,
     blocked_dates: set[date],
+    hour_preference: tuple[float, ...] | None = None,
 ) -> PlannableTask:
     sched = settings.scheduling
     tz = settings.tz
@@ -121,6 +122,7 @@ def build_plannable(
         order_hint=task.child_order,
         blocked_dates=blocked_dates,
         estimated=estimate.source not in ("todoist",),
+        hour_preference=hour_preference,
     )
 
 
@@ -147,6 +149,8 @@ def event_text(
         lines.append(f"Due: {task.due_string or task.due_date}")
     if estimate:
         source = "AI estimate" if estimate.source == "ai" else estimate.source
+        if estimate.adjustment:
+            source += f", ×{estimate.adjustment:g} from your history"
         line = f"Estimated duration: {estimate.minutes} min ({source})"
         if estimate.category:
             line += f" · {estimate.category}"

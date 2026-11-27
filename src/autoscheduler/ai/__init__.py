@@ -6,45 +6,36 @@ so they can be added without touching the reconciler or the engine:
 * :class:`TaskPreparer`      – enrich a block's calendar description (checklist, context,
                                links) before the user starts working on the task.
 * :class:`TaskBreakdown`     – split a large/vague task into concrete subtasks.
-* :class:`PreferenceLearner` – learn scheduling preferences from the ``feedback`` table
-                               (manual moves, deletions, misses) and return
-                               :class:`SchedulingHints` for the engine.
-* Duration estimation        – implement ``estimation.DurationEstimator`` and insert it into
-                               the estimator chain (see ``build_extensions``).
+
+Implemented elsewhere: AI duration estimates (``ai.estimates``) and learning from behaviour
+(``autoscheduler.learning``).
 """
 
 from __future__ import annotations
 
-from collections import Counter, defaultdict
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from enum import StrEnum
 from typing import TYPE_CHECKING, Protocol, runtime_checkable
-from zoneinfo import ZoneInfo
 
 from ..domain import TodoistTask
 
 if TYPE_CHECKING:
     from ..config import Settings
-    from ..db import Database
     from ..estimation import EstimatorChain
 
 
 class FeedbackKind(StrEnum):
+    """Rows of the ``feedback`` table. Since learning was added, every row also carries
+    ``context`` (category, project, labels) and, when known, ``base_minutes``/``base_source``
+    of the estimate that was planned (see ``learning.extract``)."""
+
     MANUAL_MOVE = "manual_move"  # data: from_start, from_end, to_start, to_end
     USER_DELETED = "user_deleted"  # data: start, end
-    MISSED = "missed"  # block ended, task still open
-    COMPLETED = "completed"  # data: completed_at, block_start (closest block)
+    MISSED = "missed"  # block ended, task still open; data: start, end
+    # data: completed_at, blocks [[start, end], …], observed_minutes (when completed during or
+    # shortly after its blocks); recurring=True for an occurrence that advanced
+    COMPLETED = "completed"
     UNSCHEDULED = "unscheduled"  # engine could not place the task; data: reason
-
-
-@dataclass(slots=True)
-class SchedulingHints:
-    """Learned preferences consumed by the engine (reserved; currently advisory only)."""
-
-    # label/project name -> preferred local hours, e.g. {"deep-work": [9, 10, 11]}
-    preferred_hours: dict[str, list[int]] = field(default_factory=dict)
-    # label -> multiplicative correction for estimated durations
-    duration_factors: dict[str, float] = field(default_factory=dict)
 
 
 @runtime_checkable
@@ -61,11 +52,6 @@ class TaskBreakdown(Protocol):
         ...
 
 
-@runtime_checkable
-class PreferenceLearner(Protocol):
-    def learn(self, db: Database) -> SchedulingHints: ...
-
-
 class NoopPreparer:
     def prepare(self, task: TodoistTask) -> str | None:
         return None
@@ -76,41 +62,10 @@ class NoopBreakdown:
         return []
 
 
-class ManualMoveStatsLearner:
-    """A simple, non-AI baseline: which local hours does the user move blocks *to*?
-
-    Produces ``preferred_hours`` per label from manual moves. Useful as a baseline and as an
-    example of how the feedback table is meant to be consumed.
-    """
-
-    def __init__(self, tz: ZoneInfo, min_samples: int = 3) -> None:
-        self.tz = tz
-        self.min_samples = min_samples
-
-    def learn(self, db: Database) -> SchedulingHints:
-        from datetime import datetime
-
-        per_label: dict[str, Counter[int]] = defaultdict(Counter)
-        for row in db.feedback(FeedbackKind.MANUAL_MOVE, limit=1000):
-            task = db.get_task(row.task_id)
-            to_start = row.data.get("to_start")
-            if not task or not to_start:
-                continue
-            hour = datetime.fromisoformat(to_start).astimezone(self.tz).hour
-            for label in task.labels or ["*"]:
-                per_label[label][hour] += 1
-        hints = SchedulingHints()
-        for label, counter in per_label.items():
-            if sum(counter.values()) >= self.min_samples:
-                hints.preferred_hours[label] = [h for h, _ in counter.most_common(3)]
-        return hints
-
-
 @dataclass(slots=True)
 class Extensions:
     preparer: TaskPreparer
     breakdown: TaskBreakdown
-    learner: PreferenceLearner | None
 
 
 def build_extensions(settings: Settings, estimators: EstimatorChain) -> Extensions:
@@ -121,5 +76,4 @@ def build_extensions(settings: Settings, estimators: EstimatorChain) -> Extensio
     return Extensions(
         preparer=NoopPreparer(),
         breakdown=NoopBreakdown(),
-        learner=ManualMoveStatsLearner(settings.tz),
     )

@@ -17,7 +17,7 @@ from .ai import Extensions, FeedbackKind, build_extensions
 from .ai.estimates import AIEstimateService
 from .calendar.filters import ignore_reason
 from .config import DeletedEventPolicy, ManualMovePolicy, Settings, WriteBackMode
-from .db import BlockRow, Database
+from .db import BlockRow, Database, TaskEstimateRow
 from .domain import (
     BlockStatus,
     BusyEvent,
@@ -28,10 +28,24 @@ from .domain import (
     TodoistTask,
 )
 from .estimation import Estimate, EstimatorChain, default_chain
-from .ports import BusySource, CalendarGateway, ConflictError, GatewayError, TaskSource
+from .learning import DurationObservation, LearnedModel, TaskContext, TimeSignal
+from .learning.extract import FEEDBACK_LIMIT, context_to_data, extract_evidence
+from .learning.learners import LearnedDurationEstimator, build_model, hour_preference_for
+from .learning.summary import summarize
+from .ports import (
+    BusySource,
+    CalendarGateway,
+    ConflictError,
+    GatewayError,
+    TaskSource,
+    TodoistSyncResult,
+)
 from .tasks import build_plannable, check_eligibility, make_draft, task_hash
 
 log = logging.getLogger(__name__)
+
+# Blocks this long before a completion count as work on the task (spill-over sessions).
+OBSERVATION_WINDOW = timedelta(hours=72)
 
 KV_SYNC_TOKEN = "todoist.sync_token"
 KV_LAST_FULL_SYNC = "todoist.last_full_sync"
@@ -108,6 +122,9 @@ class Reconciler:
         self.calendar = calendar
         self.feeds = feeds
         self.ai = ai
+        self._projects: dict[str, str] = {}
+        self._estimate_rows: dict[str, TaskEstimateRow] = {}
+        self.last_model: LearnedModel | None = None
         self.estimators = estimators or default_chain(settings.scheduling)
         self.ext = extensions or build_extensions(settings, self.estimators)
         self.clock = clock
@@ -151,7 +168,7 @@ class Reconciler:
             now,
             fixed=fixed,
             horizon_end=horizon_end,
-            hints=self._hints(),
+            hints=None,
         )
         report.warnings += result.warnings
         report.deadline_misses = {k: v.isoformat() for k, v in result.deadline_misses.items()}
@@ -170,15 +187,6 @@ class Reconciler:
         end_day = today + timedelta(days=self.settings.scheduling.horizon_days + 1)
         return datetime.combine(end_day, time(0), tzinfo=self.tz).astimezone(UTC)
 
-    def _hints(self) -> object | None:
-        if self.ext.learner is None:
-            return None
-        try:
-            return self.ext.learner.learn(self.db)
-        except Exception:  # learning is best-effort
-            log.exception("preference learner failed")
-            return None
-
     # ------------------------------------------------------------------ step 1
     def _sync_todoist(self, report: CycleReport, force_full: bool) -> None:
         token = self.db.get_kv(KV_SYNC_TOKEN)
@@ -186,9 +194,15 @@ class Reconciler:
         interval = timedelta(hours=self.settings.todoist.full_sync_interval_hours)
         if last_full_raw and self.clock() - datetime.fromisoformat(last_full_raw) > interval:
             force_full = True
-        result = self.todoist.sync(None if force_full or not token else token)
+        if force_full and token:
+            # A full sync omits completed tasks, so anything completed since the last sync
+            # would look deleted. Apply the pending incremental changes first.
+            self._apply_sync(self.todoist.sync(token), report)
+        self._apply_sync(self.todoist.sync(None if force_full or not token else token), report)
+
+    def _apply_sync(self, result: TodoistSyncResult, report: CycleReport) -> None:
         report.full_sync = result.full_sync
-        report.tasks_changed = len(result.tasks)
+        report.tasks_changed += len(result.tasks)
         if result.projects:
             self.db.upsert_projects((p.id, p.name, p.is_deleted) for p in result.projects)
         self.db.upsert_tasks(result.tasks)
@@ -260,6 +274,7 @@ class Reconciler:
                         from_end=block.written_end.isoformat(),
                         to_start=ev.interval.start.isoformat(),
                         to_end=ev.interval.end.isoformat(),
+                        **self._feedback_context(block.task_id),
                     )
                 if self.settings.scheduling.manual_move_policy is ManualMovePolicy.LOCK:
                     if block.status != BlockStatus.LOCKED:
@@ -282,6 +297,7 @@ class Reconciler:
             block.id,
             start=block.start.isoformat(),
             end=block.end.isoformat(),
+            **self._feedback_context(block.task_id),
         )
         policy = self.settings.scheduling.deleted_event_policy
         task = self.db.get_task(block.task_id)
@@ -311,27 +327,107 @@ class Reconciler:
                 if task is not None and task.checked and task.id not in completed_tasks:
                     completed_tasks.add(task.id)
                     report.completed.append(task.id)
-                    self.db.add_feedback(
-                        FeedbackKind.COMPLETED,
-                        task.id,
-                        block.id,
-                        completed_at=task.completed_at.isoformat() if task.completed_at else None,
-                        block_start=block.start.isoformat(),
-                    )
+                    self._record_completion(task, now)
             elif block.end + grace <= now:
                 assert task is not None
                 status = BlockStatus.MISSED
                 local_day = block.start.astimezone(self.tz).date()
                 if task.due_is_recurring and task.due_date and task.due_date > local_day:
                     status = BlockStatus.DONE  # recurring task advanced → occurrence done
+                    self.db.add_feedback(
+                        FeedbackKind.COMPLETED,
+                        task.id,
+                        block.id,
+                        recurring=True,
+                        blocks=[[block.start.isoformat(), block.end.isoformat()]],
+                        **self._feedback_context(task.id),
+                    )
                 else:
                     report.missed.append(task.id)
                     self.db.add_feedback(
-                        FeedbackKind.MISSED, task.id, block.id, start=block.start.isoformat()
+                        FeedbackKind.MISSED,
+                        task.id,
+                        block.id,
+                        start=block.start.isoformat(),
+                        end=block.end.isoformat(),
+                        **self._feedback_context(task.id),
                     )
                 self.db.update_block(block.id, status=status)
                 if not self.settings.scheduling.keep_past_blocks and not dry:
                     self._delete_event(block, report, reason="past block", status=status)
+
+    def _feedback_context(self, task_id: str) -> dict:
+        """Context and planned estimate stored with feedback rows for learning."""
+        out: dict = {"context": context_to_data(self._context_for_id(task_id))}
+        est = self.db.task_estimates().get(task_id)
+        if est is not None:
+            out.update(base_minutes=est.base_minutes, base_source=est.base_source)
+        return out
+
+    def _record_completion(self, task: TodoistTask, now: datetime) -> None:
+        """Record what the user actually spent on a completed task (see learning.extract)."""
+        completed_at = task.completed_at or now
+        grace = timedelta(minutes=self.settings.scheduling.missed_grace_minutes)
+        worked = [
+            b
+            for b in self.db.blocks(task_id=task.id)
+            if b.status not in (BlockStatus.REMOVED, BlockStatus.USER_DELETED)
+            and completed_at - OBSERVATION_WINDOW <= b.start < completed_at
+        ]
+        data: dict = {"completed_at": completed_at.isoformat(), **self._feedback_context(task.id)}
+        if worked:
+            data["blocks"] = [
+                [b.start.isoformat(), min(b.end, completed_at).isoformat()] for b in worked
+            ]
+            if completed_at <= max(b.end for b in worked) + grace:
+                data["observed_minutes"] = round(
+                    sum((min(b.end, completed_at) - b.start).total_seconds() for b in worked) / 60,
+                    1,
+                )
+        self.db.add_feedback(
+            FeedbackKind.COMPLETED, task.id, worked[-1].id if worked else None, **data
+        )
+
+    # ------------------------------------------------------------------ learning
+    def _context_for(self, task: TodoistTask) -> TaskContext:
+        category = None
+        if self.ai is not None and (cached := self.ai.cached(task)) is not None:
+            category = cached.category
+        else:
+            row = self._estimate_rows.get(task.id)
+            category = row.category if row else None
+        scheduled = self.settings.todoist.scheduled_label
+        return TaskContext(
+            category=category,
+            project=self._projects.get(task.project_id or "") or None,
+            labels=tuple(sorted(label for label in task.labels if label != scheduled)),
+        )
+
+    def _context_for_id(self, task_id: str) -> TaskContext:
+        task = self.db.get_task(task_id)
+        return self._context_for(task) if task is not None else TaskContext()
+
+    def learning_evidence(self) -> tuple[list[DurationObservation], list[TimeSignal]]:
+        if not self._projects:
+            self._projects = self.db.project_names()
+            self._estimate_rows = self.db.task_estimates()
+        return extract_evidence(self.db.feedback(limit=FEEDBACK_LIMIT), self._context_for_id)
+
+    def learning_summary(self, now: datetime) -> dict:
+        """What has been learned so far, for the API and CLI."""
+        return summarize(self.learned_model(now), *self.learning_evidence())
+
+    def learned_model(self, now: datetime) -> LearnedModel:
+        """Build the learned model from the feedback table (best effort)."""
+        cfg = self.settings.learning
+        if not cfg.enabled:
+            return LearnedModel(min_samples=cfg.min_samples)
+        try:
+            observations, signals = self.learning_evidence()
+            return build_model(observations, signals, cfg, now, self.tz)
+        except Exception:  # learning must never break scheduling
+            log.exception("learning failed; planning without learned preferences")
+            return LearnedModel(min_samples=cfg.min_samples)
 
     # ------------------------------------------------------------------ step 4
     def list_busy_events(self, window: Interval, report: CycleReport | None = None) -> list[BusyEvent]:
@@ -360,6 +456,8 @@ class Reconciler:
         self, now: datetime, report: CycleReport
     ) -> tuple[list[PlannableTask], dict[str, Estimate]]:
         projects = self.db.project_names()
+        self._projects = projects
+        self._estimate_rows = self.db.task_estimates()
         user_id = self.db.get_kv(KV_USER_ID)
         today = now.astimezone(self.tz).date()
         committed: dict[str, int] = defaultdict(int)
@@ -382,18 +480,42 @@ class Reconciler:
         if self.ai is not None:
             report.warnings.extend(self.ai.refresh([t for t, _ in candidates], projects))
 
+        model = self.learned_model(now)
+        self.last_model = model
+        learned = LearnedDurationEstimator(
+            self.estimators, model, self._context_for, self.settings.learning
+        )
+        estimate_rows: list[TaskEstimateRow] = []
         out: list[PlannableTask] = []
         estimates: dict[str, Estimate] = {}
         for task, skip_dates in candidates:
-            estimate = self.estimators.estimate(task)
+            base = learned.base(task)
+            estimate = learned.estimate(task)
             estimates[task.id] = estimate
+            context = self._context_for(task)
+            estimate_rows.append(
+                TaskEstimateRow(
+                    task_id=task.id,
+                    base_minutes=base.minutes,
+                    base_source=base.source,
+                    minutes=estimate.minutes,
+                    adjustment=estimate.adjustment,
+                    category=context.category,
+                )
+            )
             remaining = estimate.minutes - committed.get(task.id, 0)
             if remaining <= 0:
                 continue
             blocked = {d for d in (date.fromisoformat(x) for x in skip_dates) if d >= today}
             if len(blocked) != len(skip_dates):
                 self.db.set_task_state(task.id, skip_dates=[d.isoformat() for d in blocked])
-            out.append(build_plannable(task, estimate, remaining, self.settings, now, blocked))
+            out.append(
+                build_plannable(
+                    task, estimate, remaining, self.settings, now, blocked,
+                    hour_preference=hour_preference_for(model, context),
+                )
+            )
+        self.db.save_task_estimates(estimate_rows)
         report.eligible_tasks = len(out)
         return out, estimates
 

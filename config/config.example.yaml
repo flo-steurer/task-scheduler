@@ -76,6 +76,15 @@ scheduling:
   missed_grace_minutes: 60     # ended blocks count as done this long before being 'missed'
   stable_replanning: true
   priority_weights: { 4: 40, 3: 25, 2: 10, 1: 0 }
+  preference_strength_minutes: 180   # free time a preferred hour is worth (0 = ignore preferences)
+  preference_max_shift_days: 1       # how many days later a task may move for a preferred hour
+
+learning:
+  enabled: true                 # learn duration corrections and preferred times from behaviour
+  preferred_times: {}           # e.g. {focus: ["08:00-12:00"], "label:calls": ["14:00-17:00"]}
+  adjust_sources: [ai, default, label]   # estimates that learned factors may correct
+  min_samples: 3
+  half_life_days: 60
 
 sync:
   interval_minutes: 5

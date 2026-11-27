@@ -168,6 +168,49 @@ The CLI adds about 550 MB to the image. If you don't use AI, build without it:
 Calendar events are not. The CLI runs with all tools disabled and without the scheduler's other
 secrets in its environment.
 
+### Learning from your behaviour
+
+The scheduler watches what you do with its blocks and adapts. Nothing needs to be set up; the
+data is recorded automatically.
+
+**Durations.** Work time is measured from when the block started until you tick off the task. A
+task finished 30 minutes into a 60-minute block counts as 30 minutes. A task that overran into a
+missed block and was finished in the next block counts the missed block as well. A block you
+resize in Calendar counts as "this needs that long". From this, the scheduler learns a
+correction factor per AI category, project and label (for example `category:focus ×1.3`) and
+applies it to AI, default and label estimates. Your explicit Todoist durations and `(45m)` title
+hints are never changed. The event shows it: `Estimated duration: 80 min (AI estimate, ×1.3
+from your history) · focus`.
+
+**Preferred times.** Blocks you drag *to* a time make that time more attractive for similar
+tasks. The time you dragged them *away* from, missed blocks and deleted blocks make it less
+attractive. Completed blocks count positively. New blocks then trade a little free time for a
+better hour. A preference never pushes a task past its due date or deadline, and urgent tasks
+stay on their day.
+
+How cautious it is:
+* A group needs `learning.min_samples` (default 3) observations before anything is applied.
+* Few observations move a factor only a little. One odd task can't skew it, because the median
+  is used.
+* Factors stay between ×0.5 and ×2. Older observations fade, with a half-life of 60 days.
+
+You can also state preferences directly. They apply immediately and combine with what is
+learned:
+
+```yaml
+learning:
+  preferred_times:
+    focus: ["08:00-12:00"]            # AI category
+    label:calls: ["14:00-17:00"]
+    project:Uni: ["09:00-13:00"]
+scheduling:
+  preference_strength_minutes: 180    # how much free time a preferred hour is worth
+  preference_max_shift_days: 1        # how far a task may move to reach a preferred hour
+```
+
+See what has been learned so far with `docker compose run --rm autoscheduler learning`, or at
+`GET /learning`.
+
 ## Installation
 
 ### Prerequisites
@@ -318,6 +361,7 @@ The most important settings:
 | `calendar.ics_feeds` | – | Subscription URLs that block time. See [Which calendar events block time](#which-calendar-events-block-time). |
 | `calendar.ignore_event_titles`, `ignore_events_longer_than_hours`, `calendar_rules` | – | Events that should not block time. |
 | `ai.enabled`, `ai.model`, `ai.user_context` | `false`, `haiku`, – | [AI duration estimates](#ai-duration-estimates). |
+| `learning.enabled`, `learning.preferred_times` | `true`, – | [Learning from your behaviour](#learning-from-your-behaviour). |
 | `calendar.target_calendar` | `Todoist Schedule` | Calendar owned by the scheduler. Don't put important events there. |
 | `todoist.include_undated` | `false` | Also schedule tasks without due date and deadline. |
 | `todoist.max_days_until_due` | 14 | Skip tasks due further ahead than this. `null` = no limit. |
@@ -339,6 +383,7 @@ header or the `?key=` parameter.
 | `POST /preview` | Dry-run cycle against live data. Writes nothing. |
 | `POST /run?full_sync=true&wait=true` | Run a cycle now. Useful from an iOS Shortcut after adding tasks. |
 | `GET /runs` | Recent cycle history with warnings and errors. |
+| `GET /learning` | Learned duration factors and preferred times, with the evidence behind them. |
 | `GET /docs` | OpenAPI UI. |
 
 Through Traefik the API is reachable from your phone, e.g. an iOS Shortcut can call
@@ -375,8 +420,6 @@ src/autoscheduler/
 
 ## Roadmap
 
-* **Learning from behaviour**: correct AI estimates from actual completions and misses
-  (`feedback` table), and prefer the hours you drag tasks to, per category.
 * **Task preparation**: `ai.TaskPreparer` adds checklists and context to the event description.
 * **Task breakdown**: `ai.TaskBreakdown` proposes Todoist subtasks for large or vague tasks.
 * **Preference learning**: `ai.PreferenceLearner` turns manual moves into preferred hours per

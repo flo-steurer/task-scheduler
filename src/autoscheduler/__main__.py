@@ -4,6 +4,7 @@
     autoscheduler check              # validate config and test Todoist + iCloud connectivity
     autoscheduler plan               # dry run: show what would be scheduled
     autoscheduler busy [--days N]    # list calendar events and whether they block time
+    autoscheduler learning           # show what has been learned from your behaviour
     autoscheduler run [--full-sync]  # run one cycle now
     autoscheduler cleanup            # delete all future scheduler blocks from the calendar
 """
@@ -191,6 +192,35 @@ def _check_ai(settings: Settings) -> bool:
     return True
 
 
+def cmd_learning(settings: Settings, db: Database, args: argparse.Namespace) -> int:
+    """Show what has been learned from completions, drags, misses and deletions."""
+    from .service import build_reconciler
+
+    rec = build_reconciler(settings, db)
+    summary = rec.learning_summary(datetime.now(UTC))
+    ev = summary["evidence"]
+    print(
+        f"Evidence: {ev['duration_observations']} duration observations, "
+        f"{ev['time_signals']} time signals (a key needs {ev['min_samples']})."
+    )
+    print("\nDuration corrections (applied to: "
+          f"{', '.join(settings.learning.adjust_sources)}):")
+    for f in summary["duration_factors"] or [{"key": "–", "factor": None, "samples": 0}]:
+        if f["factor"] is None:
+            print("  none yet")
+            break
+        print(f"  {f['key']:<28} ×{f['factor']:<5}  ({f['samples']} observations)")
+    print("\nTime preferences:")
+    if not summary["time_preferences"]:
+        print("  none yet")
+    for p in summary["time_preferences"]:
+        origin = "config" if p["source"] == "config" else f"{p['samples']} signals"
+        preferred = ", ".join(p["preferred"]) or "–"
+        avoided = ", ".join(p["avoided"]) or "–"
+        print(f"  {p['key']:<28} prefers {preferred}; avoids {avoided}  ({origin})")
+    return 0
+
+
 def cmd_busy(settings: Settings, db: Database, args: argparse.Namespace) -> int:
     """List events from busy calendars and feeds, and whether each one blocks time."""
     from .calendar import CalDAVGateway, IcsFeedReader, ignore_reason
@@ -267,6 +297,7 @@ def main(argv: list[str] | None = None) -> int:
     p_plan.add_argument("--full-sync", action="store_true")
     p_run = sub.add_parser("run", help="run one scheduling cycle now")
     p_run.add_argument("--full-sync", action="store_true")
+    sub.add_parser("learning", help="show learned duration corrections and preferred times")
     p_busy = sub.add_parser("busy", help="list calendar events and whether they block time")
     p_busy.add_argument("--days", type=int, default=7)
     p_clean = sub.add_parser("cleanup", help="delete future scheduler blocks")
@@ -288,6 +319,8 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_run(settings, db, args, dry=True)
     if command == "run":
         return cmd_run(settings, db, args, dry=False)
+    if command == "learning":
+        return cmd_learning(settings, db, args)
     if command == "busy":
         return cmd_busy(settings, db, args)
     if command == "cleanup":

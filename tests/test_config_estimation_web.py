@@ -90,3 +90,11 @@ def test_api_requires_key_and_runs_cycle():
     assert client.get("/", headers={"X-API-Key": "secret"}).status_code == 200
     runs = client.get("/runs", headers={"X-API-Key": "secret"}).json()
     assert [r["trigger"] for r in runs] == ["api", "preview"]
+
+
+def test_learning_endpoint_reports_model_and_evidence():
+    client = TestClient(create_app(_service("secret")))
+    assert client.get("/learning").status_code == 401
+    body = client.get("/learning", headers={"X-API-Key": "secret"}).json()
+    assert body["evidence"] == {"duration_observations": 0, "time_signals": 0, "min_samples": 3}
+    assert body["duration_factors"] == [] and body["time_preferences"] == []

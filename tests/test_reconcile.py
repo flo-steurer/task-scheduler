@@ -344,3 +344,15 @@ def test_start_date_mode_places_overdue_before_later_start_dates(env):
     start = {t: cal.by_task(t)[0].interval.start for t in ("z-overdue", "m-today", "a-tomorrow")}
     assert start["z-overdue"] < start["m-today"]
     assert start["a-tomorrow"] >= local(1, 0)  # never before its start date
+
+
+def test_completion_right_before_the_daily_full_sync_is_not_mistaken_for_deletion(env):
+    settings, db, todoist, cal, clock, rec = env
+    todoist.put(task("A", 30))
+    rec.run_cycle()
+    todoist.complete("A")
+    clock.now += timedelta(hours=settings.todoist.full_sync_interval_hours + 1)
+    report = rec.run_cycle()
+    assert report.full_sync
+    assert report.completed == ["A"]
+    assert db.get_task("A").checked and not db.get_task("A").is_deleted

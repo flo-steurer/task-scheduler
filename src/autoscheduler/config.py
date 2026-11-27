@@ -230,7 +230,7 @@ class SchedulingConfig(_Model):
     # Time preferences (PlannableTask.hour_preference): how many minutes of delay a fully
     # preferred hour is worth compared with a neutral one, and how many local days a task may
     # be shifted beyond its earliest feasible day to reach a preferred hour.
-    preference_strength_minutes: int = Field(90, ge=0)
+    preference_strength_minutes: int = Field(180, ge=0)
     preference_max_shift_days: int = Field(1, ge=0, le=7)
     priority_weights: dict[int, float] = Field(
         default_factory=lambda: {4: 40.0, 3: 25.0, 2: 10.0, 1: 0.0}

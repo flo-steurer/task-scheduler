@@ -105,6 +105,11 @@ def create_app(service: SchedulerService) -> FastAPI:
         report = service.run_once(trigger="api", force_full_sync=full_sync)
         return report.to_dict()
 
+    @app.get("/learning", dependencies=[Depends(require_key)])
+    def learning() -> dict:
+        """Learned duration factors and time preferences, with the evidence behind them."""
+        return service.reconciler.learning_summary(datetime.now(UTC))
+
     @app.get("/runs", dependencies=[Depends(require_key)])
     def runs(limit: int = 20) -> list[dict]:
         return [
