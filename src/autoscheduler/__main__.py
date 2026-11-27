@@ -3,6 +3,7 @@
     autoscheduler serve              # background loop + HTTP API (default in Docker)
     autoscheduler check              # validate config and test Todoist + iCloud connectivity
     autoscheduler plan               # dry run: show what would be scheduled
+    autoscheduler busy [--days N]    # list calendar events and whether they block time
     autoscheduler run [--full-sync]  # run one cycle now
     autoscheduler cleanup            # delete all future scheduler blocks from the calendar
 """
@@ -13,7 +14,7 @@ import argparse
 import logging
 import signal
 import sys
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 from . import __version__
 from .config import Settings, load_settings
@@ -140,8 +141,6 @@ def cmd_check(settings: Settings, db: Database, args: argparse.Namespace) -> int
             action = "will be created" if settings.calendar.create_target_calendar else "MISSING"
             print(f"  target calendar '{settings.calendar.target_calendar}' {action}")
         now = datetime.now(UTC)
-        from datetime import timedelta
-
         busy = gateway.list_busy_events(Interval(now, now + timedelta(days=7)))
         print(f"✔ iCloud: {len(busy)} events in busy calendars over the next 7 days")
     except Exception as exc:
@@ -149,7 +148,62 @@ def cmd_check(settings: Settings, db: Database, args: argparse.Namespace) -> int
         print(f"✘ iCloud: {exc}")
     finally:
         gateway.close()
+    if settings.calendar.ics_feeds:
+        from .calendar import IcsFeedReader
+
+        now = datetime.now(UTC)
+        week = Interval(now, now + timedelta(days=7))
+        for feed in settings.calendar.ics_feeds:
+            reader = IcsFeedReader([feed], settings.tz)
+            try:
+                count = len(reader.list_busy_events(week))
+            finally:
+                reader.close()
+            if reader.warnings:
+                ok = False
+                print(f"✘ Feed {feed.name!r}: {reader.warnings[0]}")
+            else:
+                print(f"✔ Feed {feed.name!r}: {count} events over the next 7 days")
     return 0 if ok else 1
+
+
+def cmd_busy(settings: Settings, db: Database, args: argparse.Namespace) -> int:
+    """List events from busy calendars and feeds, and whether each one blocks time."""
+    from .calendar import CalDAVGateway, IcsFeedReader, ignore_reason
+
+    tz = settings.tz
+    now = datetime.now(UTC)
+    window = Interval(now, now + timedelta(days=args.days))
+    gateway = CalDAVGateway(settings.calendar, tz)
+    feeds = IcsFeedReader(settings.calendar.ics_feeds, tz)
+    try:
+        events = gateway.list_busy_events(window) + feeds.list_busy_events(window)
+    finally:
+        gateway.close()
+        feeds.close()
+    for warning in feeds.warnings:
+        print(f"! {warning}")
+
+    blocking = 0
+    current_day = None
+    for ev in sorted(events, key=lambda e: (e.interval.start, e.calendar, e.summary)):
+        start, end = ev.interval.start.astimezone(tz), ev.interval.end.astimezone(tz)
+        if start.date() != current_day:
+            current_day = start.date()
+            print(f"\n{start:%a %d.%m.%Y}")
+        if ev.all_day:
+            when = "all day"
+        elif end.date() != start.date():
+            when = f"{start:%H:%M}–{end:%d.%m %H:%M}"
+        else:
+            when = f"{start:%H:%M}–{end:%H:%M}"
+        reason = ignore_reason(ev, settings.calendar)
+        blocking += reason is None
+        mark = "■" if reason is None else "·"
+        suffix = "" if reason is None else f"   (ignored: {reason})"
+        print(f"  {mark} {when:<17} {ev.summary[:60]}  [{ev.calendar}]{suffix}")
+    print(f"\n{len(events)} events, {blocking} block time (■), {len(events) - blocking} ignored (·)")
+    return 0
 
 
 def cmd_cleanup(settings: Settings, db: Database, args: argparse.Namespace) -> int:
@@ -189,6 +243,8 @@ def main(argv: list[str] | None = None) -> int:
     p_plan.add_argument("--full-sync", action="store_true")
     p_run = sub.add_parser("run", help="run one scheduling cycle now")
     p_run.add_argument("--full-sync", action="store_true")
+    p_busy = sub.add_parser("busy", help="list calendar events and whether they block time")
+    p_busy.add_argument("--days", type=int, default=7)
     p_clean = sub.add_parser("cleanup", help="delete future scheduler blocks")
     p_clean.add_argument("--include-locked", action="store_true")
     p_clean.add_argument("--yes", action="store_true")
@@ -208,6 +264,8 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_run(settings, db, args, dry=True)
     if command == "run":
         return cmd_run(settings, db, args, dry=False)
+    if command == "busy":
+        return cmd_busy(settings, db, args)
     if command == "cleanup":
         return cmd_cleanup(settings, db, args)
     parser.error(f"unknown command {command}")

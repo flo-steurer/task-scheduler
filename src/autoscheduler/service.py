@@ -9,7 +9,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 
-from .calendar import CalDAVGateway
+from .calendar import CalDAVGateway, IcsFeedReader
 from .config import Settings
 from .db import Database
 from .ports import CalendarGateway, GatewayError, TaskSource
@@ -29,7 +29,12 @@ def build_reconciler(settings: Settings, db: Database) -> Reconciler:
         timeout=settings.todoist.request_timeout_seconds,
     )
     calendar: CalendarGateway = CalDAVGateway(settings.calendar, settings.tz)
-    return Reconciler(settings, db, todoist, calendar)
+    feeds = (
+        IcsFeedReader(settings.calendar.ics_feeds, settings.tz)
+        if settings.calendar.ics_feeds
+        else None
+    )
+    return Reconciler(settings, db, todoist, calendar, feeds=feeds)
 
 
 @dataclass
@@ -171,7 +176,10 @@ class SchedulerService:
     def _close_reconciler(self) -> None:
         if self._reconciler is None:
             return
-        for gateway in (self._reconciler.todoist, self._reconciler.calendar):
+        rec = self._reconciler
+        for gateway in (rec.todoist, rec.calendar, rec.feeds):
+            if gateway is None:
+                continue
             try:
                 gateway.close()
             except Exception:  # pragma: no cover - best effort

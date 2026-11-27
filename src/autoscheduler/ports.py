@@ -53,6 +53,17 @@ class TaskSource(Protocol):
 
 
 @runtime_checkable
+class BusySource(Protocol):
+    """Extra read-only source of busy events (e.g. ICS subscriptions)."""
+
+    warnings: list[str]  # problems from the last ``list_busy_events`` call (non-fatal)
+
+    def list_busy_events(self, window: Interval) -> list[BusyEvent]: ...
+
+    def close(self) -> None: ...
+
+
+@runtime_checkable
 class CalendarGateway(Protocol):
     def ensure_target_calendar(self) -> None:
         """Find (or create, if configured) the scheduler-owned target calendar."""

@@ -87,6 +87,51 @@ calendar block.
 | Delete a block in Calendar | Default: the task is rescheduled on another day (`deleted_event_policy`). |
 | Create your own event in the *Todoist Schedule* calendar | It is treated as busy time. |
 
+### Which calendar events block time
+
+Every event in your iCloud calendars (except the scheduler's own calendar and
+`calendar.ignore_calendars`) blocks time, plus a buffer before and after. These never block:
+cancelled events, events without duration, all-day events (`all_day_events_block`), and events
+shown as *free* (`transparent_events_block`).
+
+**Subscriptions.** iCloud does not expose subscribed calendars (webcal links) to other apps.
+Add the subscription URL as a feed instead. Most uni systems and Google/Outlook ("secret address
+in iCal format") offer one:
+
+```yaml
+calendar:
+  ics_feeds:
+    - name: TU Wien
+      url: webcal://…            # contains a secret token: keep config.yaml private
+```
+
+Feeds are refreshed every 30 minutes. If a refresh fails, the last copy is used and a warning is
+logged.
+
+**Events that should not block.** Timetables often contain events you don't attend, such as
+"lab open 08:00–21:00", registration markers, or parallel exercise groups. Ignore them by title
+(case-insensitive regex) or by length, for all calendars or per calendar:
+
+```yaml
+calendar:
+  ignore_event_titles: ["^Anmeldebeginn", "Kreuzerl"]
+  calendar_rules:
+    TU Wien:
+      ignore_titles: ["DSLab"]
+      ignore_longer_than_hours: 8
+```
+
+To check the result, list the next days' events and see which ones block:
+
+```bash
+docker compose run --rm autoscheduler busy --days 7
+```
+```
+Mon 30.11.2026
+  ■ 10:00–13:00       194.143 VU Information Systems Engineering  [TU Wien]
+  · 08:00–21:00       194.024 VU Verteilte Systeme  [TU Wien]   (ignored: longer than 8 h)
+```
+
 ## Installation
 
 ### Prerequisites
@@ -234,6 +279,8 @@ The most important settings:
 | `scheduling.manual_move_policy` | `lock` | `lock` = dragged blocks stay put. `ignore` = they may be moved again. |
 | `scheduling.deleted_event_policy` | `skip_day` | `reschedule`, `skip_day`, or `unschedule` (until the task changes). |
 | `calendar.busy_calendars` | all | Which calendars block time. `ignore_calendars` excludes some. |
+| `calendar.ics_feeds` | – | Subscription URLs that block time. See [Which calendar events block time](#which-calendar-events-block-time). |
+| `calendar.ignore_event_titles`, `ignore_events_longer_than_hours`, `calendar_rules` | – | Events that should not block time. |
 | `calendar.target_calendar` | `Todoist Schedule` | Calendar owned by the scheduler. Don't put important events there. |
 | `todoist.include_undated` | `false` | Also schedule tasks without due date and deadline. |
 | `todoist.max_days_until_due` | 14 | Skip tasks due further ahead than this. `null` = no limit. |

@@ -29,6 +29,20 @@ calendar:
   event_title_prefix: ""        # e.g. "✓ "
   all_day_events_block: false
   transparent_events_block: false   # events shown as "free"
+  # Calendar subscriptions iCloud does not expose via CalDAV (uni timetable, Google/Outlook
+  # "secret address in iCal format", …). They block time like your other calendars.
+  ics_feeds: []
+  #  - name: TU Wien
+  #    url: webcal://example.org/calendar.ics?token=…   # treat like a password
+  #    refresh_minutes: 30
+  # Events that should never block time (all calendars and feeds).
+  ignore_event_titles: []            # case-insensitive regexes, e.g. ["^Anmeldebeginn", "Kreuzerl"]
+  ignore_events_longer_than_hours: null   # e.g. 10 = ignore "open lab 08:00–21:00"
+  # Per calendar/feed (by name): titles add to the list above, the hour limit replaces it.
+  calendar_rules: {}
+  #  TU Wien:
+  #    ignore_titles: ["DSLab"]
+  #    ignore_longer_than_hours: 8
   tentative_events_block: true
 
 scheduling:

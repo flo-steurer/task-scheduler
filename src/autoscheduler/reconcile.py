@@ -14,10 +14,12 @@ from datetime import UTC, date, datetime, time, timedelta
 
 from . import engine
 from .ai import Extensions, FeedbackKind, build_extensions
+from .calendar.filters import ignore_reason
 from .config import DeletedEventPolicy, ManualMovePolicy, Settings, WriteBackMode
 from .db import BlockRow, Database
 from .domain import (
     BlockStatus,
+    BusyEvent,
     ExistingBlock,
     Interval,
     ManagedEvent,
@@ -25,7 +27,7 @@ from .domain import (
     TodoistTask,
 )
 from .estimation import Estimate, EstimatorChain, default_chain
-from .ports import CalendarGateway, ConflictError, GatewayError, TaskSource
+from .ports import BusySource, CalendarGateway, ConflictError, GatewayError, TaskSource
 from .tasks import build_plannable, check_eligibility, make_draft, task_hash
 
 log = logging.getLogger(__name__)
@@ -96,11 +98,13 @@ class Reconciler:
         estimators: EstimatorChain | None = None,
         extensions: Extensions | None = None,
         clock: Callable[[], datetime] = lambda: datetime.now(UTC),
+        feeds: BusySource | None = None,
     ) -> None:
         self.settings = settings
         self.db = db
         self.todoist = todoist
         self.calendar = calendar
+        self.feeds = feeds
         self.estimators = estimators or default_chain(settings.scheduling)
         self.ext = extensions or build_extensions(settings, self.estimators)
         self.clock = clock
@@ -131,7 +135,7 @@ class Reconciler:
             now - timedelta(minutes=sched.buffer_after_events_minutes),
             horizon_end + timedelta(minutes=sched.buffer_before_events_minutes),
         )
-        busy = self._busy_intervals(busy_window, extra_busy)
+        busy = self._busy_intervals(busy_window, extra_busy, report)
         plannables, estimates = self._plannable_tasks(now, report)
         fixed, existing = self._block_inputs(now, horizon_end)
 
@@ -327,17 +331,23 @@ class Reconciler:
                     self._delete_event(block, report, reason="past block", status=status)
 
     # ------------------------------------------------------------------ step 4
-    def _busy_intervals(self, window: Interval, extra: list[Interval]) -> list[Interval]:
+    def list_busy_events(self, window: Interval, report: CycleReport | None = None) -> list[BusyEvent]:
+        """All events from busy calendars and feeds, before filtering."""
+        events = list(self.calendar.list_busy_events(window))
+        if self.feeds is not None:
+            events += self.feeds.list_busy_events(window)
+            if report is not None:
+                report.warnings.extend(self.feeds.warnings)
+        return events
+
+    def _busy_intervals(
+        self, window: Interval, extra: list[Interval], report: CycleReport
+    ) -> list[Interval]:
         cal = self.settings.calendar
         busy = list(extra)
-        for ev in self.calendar.list_busy_events(window):
-            if ev.all_day and not cal.all_day_events_block:
-                continue
-            if ev.transparent and not cal.transparent_events_block:
-                continue
-            if ev.tentative and not cal.tentative_events_block:
-                continue
-            busy.append(ev.interval)
+        for ev in self.list_busy_events(window, report):
+            if ignore_reason(ev, cal) is None:
+                busy.append(ev.interval)
         return busy
 
     def _task_hash(self, task: TodoistTask) -> str:

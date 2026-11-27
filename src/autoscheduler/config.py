@@ -12,6 +12,7 @@ override YAML values:
 from __future__ import annotations
 
 import os
+import re
 from datetime import time
 from enum import StrEnum
 from pathlib import Path
@@ -119,6 +120,45 @@ class TodoistConfig(_Model):
     request_timeout_seconds: float = 20.0
 
 
+def _check_patterns(patterns: list[str]) -> list[str]:
+    for pattern in patterns:
+        try:
+            re.compile(pattern)
+        except re.error as exc:
+            raise ValueError(f"invalid title pattern {pattern!r}: {exc}") from None
+    return patterns
+
+
+class IcsFeed(_Model):
+    """A read-only calendar subscription (webcal/ICS URL) whose events block time."""
+
+    name: str
+    url: str  # https:// or webcal://; often contains a secret token – never logged
+    refresh_minutes: int = Field(30, ge=1)
+
+    @field_validator("url")
+    @classmethod
+    def _normalise_url(cls, value: str) -> str:
+        value = value.strip()
+        if value.lower().startswith("webcal://"):
+            value = "https://" + value[len("webcal://") :]
+        if not value.lower().startswith(("https://", "http://")):
+            raise ValueError("ICS feed url must start with https://, http:// or webcal://")
+        return value
+
+
+class EventFilter(_Model):
+    """Per-calendar rules for events that should not block time."""
+
+    ignore_titles: list[str] = Field(default_factory=list)  # case-insensitive regexes
+    ignore_longer_than_hours: float | None = Field(None, gt=0)
+
+    @field_validator("ignore_titles")
+    @classmethod
+    def _valid_patterns(cls, value: list[str]) -> list[str]:
+        return _check_patterns(value)
+
+
 class CalendarConfig(_Model):
     url: str = "https://caldav.icloud.com"
     username: str = ""
@@ -132,6 +172,27 @@ class CalendarConfig(_Model):
     all_day_events_block: bool = False  # all-day events block the whole working day
     transparent_events_block: bool = False  # events marked "free" (TRANSP:TRANSPARENT)
     tentative_events_block: bool = True
+    # Subscriptions that are not visible via iCloud CalDAV (uni, Google/Outlook ICS links …).
+    ics_feeds: list[IcsFeed] = Field(default_factory=list)
+    # Events whose title matches one of these case-insensitive regexes never block time.
+    ignore_event_titles: list[str] = Field(default_factory=list)
+    # Timed events longer than this never block time (e.g. "lab open 08:00–21:00").
+    ignore_events_longer_than_hours: float | None = Field(None, gt=0)
+    # Per-calendar (or per-feed, by name) rules; titles add to the global list, the hour
+    # limit replaces the global one.
+    calendar_rules: dict[str, EventFilter] = Field(default_factory=dict)
+
+    @field_validator("ignore_event_titles")
+    @classmethod
+    def _valid_patterns(cls, value: list[str]) -> list[str]:
+        return _check_patterns(value)
+
+    @model_validator(mode="after")
+    def _unique_feed_names(self) -> CalendarConfig:
+        names = [feed.name for feed in self.ics_feeds]
+        if len(names) != len(set(names)):
+            raise ValueError("ics_feeds names must be unique")
+        return self
     request_timeout_seconds: float = 30.0
 
 
