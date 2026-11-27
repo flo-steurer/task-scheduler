@@ -79,7 +79,7 @@ calendar block.
 
 | You do… | Effect |
 |---|---|
-| Add a task in Todoist | It is scheduled within one interval. |
+| Add a task in Todoist | It is scheduled within seconds with [webhooks](#instant-updates-via-todoist-webhooks), otherwise within one interval. |
 | Set a duration in Todoist, or add `(45m)` to the title | That duration is used. |
 | Write `rest 30m` (or `left 1h`, `noch 45 min`, `[rest 1,5 Std]`) in the title or description | Only that much is still planned, minus blocks you work from now on. Remove it to go back to the full estimate. |
 | Miss a block (it ends and you don't tick off the task) | The task is rescheduled. Half of the missed time counts as done, up to half of the estimate (`missed_block_credit`). |
@@ -133,6 +133,32 @@ Mon 30.11.2026
   ■ 10:00–13:00       194.143 VU Information Systems Engineering  [TU Wien]
   · 08:00–21:00       194.024 VU Verteilte Systeme  [TU Wien]   (ignored: longer than 8 h)
 ```
+
+### Instant updates via Todoist webhooks
+
+Without webhooks, Todoist is checked every `sync.interval_minutes` (default 5). With them, a
+change in Todoist triggers replanning within a few seconds. Several changes in a row are batched
+(`todoist.webhook_debounce_seconds`). Polling stays on as a fallback, because Todoist doesn't
+guarantee delivery. Webhooks need the public HTTPS hostname from the Traefik setup.
+
+1. Create an app in the [Todoist App Management Console](https://app.todoist.com/app/settings/integrations/app-management):
+   * **OAuth redirect URL**: `https://<your host>/oauth/todoist/callback`
+   * **Webhook callback URL**: `https://<your host>/webhooks/todoist`, with the `item:*`,
+     `project:*`, `section:*` and `label:*` events. Then click *Activate webhook*.
+2. Put the app's credentials into `.env` and restart with `docker compose up -d`:
+   ```bash
+   TODOIST_CLIENT_ID=...
+   TODOIST_CLIENT_SECRET=...
+   ```
+3. Open `https://<your host>/oauth/todoist/start?key=<AUTOSCHEDULER_API_KEY>` in your browser
+   and approve the app. Todoist only sends webhooks after this step, even for your own
+   account. The scheduler doesn't keep the token it receives; it keeps using
+   `TODOIST_API_TOKEN` to read your tasks.
+4. Check it with `docker compose run --rm autoscheduler check`, which shows whether the
+   connection is active. `/status` shows `webhooks_received` and `last_webhook_at`.
+
+Requests without a valid Todoist signature are rejected. Events from other Todoist users, and
+comment, reminder and filter events, are ignored.
 
 ### AI duration estimates
 
@@ -385,6 +411,8 @@ header or the `?key=` parameter.
 | `GET /plan` | Upcoming blocks from the database (no external calls). |
 | `POST /preview` | Dry-run cycle against live data. Writes nothing. |
 | `POST /run?full_sync=true&wait=true` | Run a cycle now. Useful from an iOS Shortcut after adding tasks. |
+| `POST /webhooks/todoist` | Todoist webhook receiver (signature-checked, no API key). |
+| `GET /oauth/todoist/start` | One-time Todoist connection that activates webhooks (API key required). |
 | `GET /runs` | Recent cycle history with warnings and errors. |
 | `GET /learning` | Learned duration factors and preferred times, with the evidence behind them. |
 | `GET /docs` | OpenAPI UI. |
@@ -425,12 +453,12 @@ src/autoscheduler/
 
 * **Task preparation**: `ai.TaskPreparer` adds checklists and context to the event description.
 * **Task breakdown**: `ai.TaskBreakdown` proposes Todoist subtasks for large or vague tasks.
-* Todoist webhooks as an instant trigger (needs an OAuth app and a public HTTPS URL).
 
 ## Limitations
 
 * Only one Todoist account and one iCloud account per instance.
-* iCloud has no push for third-party CalDAV clients, so changes are picked up on the next poll.
+* iCloud has no push for third-party CalDAV clients, so calendar changes are picked up on the
+  next poll (`sync.interval_minutes`). Todoist changes arrive instantly with webhooks.
 * Recurring Todoist tasks are scheduled for their next occurrence only, and never before its due date.
 * A task with locked blocks gets only its remaining estimated time planned.
 

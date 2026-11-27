@@ -7,6 +7,8 @@ log_level: INFO
 
 todoist:
   # api_token: set TODOIST_API_TOKEN instead
+  # client_id / client_secret: set TODOIST_CLIENT_ID / TODOIST_CLIENT_SECRET to enable webhooks
+  webhook_debounce_seconds: 5   # wait this long after a Todoist change before replanning
   include_projects: []          # project names; empty = all projects
   exclude_projects: []
   require_labels: []            # e.g. ["autoschedule"] to opt in per task
@@ -98,6 +100,7 @@ server:
   host: 0.0.0.0
   port: 8080
   # api_key: set AUTOSCHEDULER_API_KEY instead
+  # public_url: https://scheduler.example.com   # default: https://$AUTOSCHEDULER_HOST
 
 ai:
   # AI duration estimates and task categories via the Claude Code CLI (bundled in the image).

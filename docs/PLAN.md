@@ -144,4 +144,5 @@ Package layout (`src/autoscheduler`):
 5. First live run, Traefik deployment, ICS feeds and busy-event rules ✔
 6. AI duration + category estimates via Claude Code CLI (subscription token) ✔
 7. Learning from behaviour: duration factors and preferred hours per category/project/label ✔
-8. Later: preparation notes, opt-in breakdown, webhooks trigger, web UI
+8. Todoist webhooks (OAuth connect) and partial progress (remaining-time hints, missed credit) ✔
+9. Later: preparation notes, opt-in breakdown, web UI

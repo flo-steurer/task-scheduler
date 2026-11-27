@@ -71,7 +71,7 @@ def register_todoist_routes(
         if resource not in EVENT_RESOURCES or not action:
             return Response(status_code=200)
         user_id = await run_in_threadpool(service.db.get_kv, KV_USER_ID)
-        if user_id is not None and payload.get("user_id") != user_id:
+        if user_id is not None and str(payload.get("user_id")) != user_id:
             return Response(status_code=200)
 
         delivery_id = request.headers.get("X-Todoist-Delivery-ID")
