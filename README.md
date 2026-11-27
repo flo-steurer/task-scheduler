@@ -57,7 +57,8 @@ Todoist has two separate fields, and the scheduler treats them differently:
   *deadline at risk*.
 * **Due date** is your intended date. How it is used depends on `due_date_mode`:
   * `soft_deadline` (default): an urgency signal. Tasks due today or overdue come first.
-  * `start_date`: the task is not scheduled before its due date (a "do date").
+  * `start_date`: the task is not scheduled before its due date (a "do date"). Once that date
+    has arrived, overdue tasks come before tasks due today, which come before later ones.
   * `ignore`: the due date is not used.
 * A due date **with a time** (e.g. "Thu 15:30") is placed exactly at that time when
   `respect_due_times: true`.

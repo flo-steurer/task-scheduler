@@ -35,7 +35,10 @@ def test_score_adds_both_signals_and_orders_undated_tasks_by_priority() -> None:
     assert scores == [0, 40, 40, 80, 120]
 
 
-@pytest.mark.parametrize("mode", [DueDateMode.IGNORE, DueDateMode.START_DATE])
-def test_due_date_only_adds_urgency_in_soft_deadline_mode(mode: DueDateMode) -> None:
+@pytest.mark.parametrize(
+    ("mode", "expected"),
+    [(DueDateMode.SOFT_DEADLINE, 145), (DueDateMode.START_DATE, 145), (DueDateMode.IGNORE, 105)],
+)
+def test_due_date_adds_urgency_unless_ignored(mode: DueDateMode, expected: float) -> None:
     task = PlannableTask("t", "Task", 30, priority=3, due_date=TODAY, deadline=TODAY)
-    assert score_task(task, TODAY, SchedulingConfig(due_date_mode=mode)) == 105
+    assert score_task(task, TODAY, SchedulingConfig(due_date_mode=mode)) == expected

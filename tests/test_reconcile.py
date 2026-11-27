@@ -7,7 +7,7 @@ from zoneinfo import ZoneInfo
 
 import pytest
 
-from autoscheduler.config import Settings
+from autoscheduler.config import DueDateMode, Settings
 from autoscheduler.db import Database
 from autoscheduler.domain import BlockStatus, Interval, TodoistTask
 from autoscheduler.reconcile import Reconciler
@@ -330,3 +330,17 @@ def test_task_moved_far_ahead_loses_its_block_and_returns_later(env):
     clock.now += timedelta(days=6)  # due date is now 14 days away
     rec.run_cycle()
     assert len(cal.by_task("A")) == 1
+
+
+def test_start_date_mode_places_overdue_before_later_start_dates(env):
+    settings, db, todoist, cal, clock, rec = env
+    settings.scheduling.due_date_mode = DueDateMode.START_DATE
+    today = local(0, 8).astimezone(VIE).date()
+    # Same priority; IDs sort the wrong way round, so only urgency can order them.
+    todoist.put(task("a-tomorrow", 60, due_date=today + timedelta(days=1)))
+    todoist.put(task("m-today", 60, due_date=today))
+    todoist.put(task("z-overdue", 60, due_date=today - timedelta(days=1)))
+    rec.run_cycle()
+    start = {t: cal.by_task(t)[0].interval.start for t in ("z-overdue", "m-today", "a-tomorrow")}
+    assert start["z-overdue"] < start["m-today"]
+    assert start["a-tomorrow"] >= local(1, 0)  # never before its start date

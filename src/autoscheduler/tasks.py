@@ -101,8 +101,9 @@ def build_plannable(
     # completing an occurrence would immediately schedule the next one for today.
     start_date_mode = sched.due_date_mode is DueDateMode.START_DATE or task.due_is_recurring
     if start_date_mode and task.due_date:
+        # Not before the due date – but the date still drives urgency, so overdue tasks and
+        # tasks due today are placed before ones that only became available later.
         earliest_start = task.due_datetime or local_midnight(task.due_date, tz)
-        due_date = None  # used as a start constraint, not as urgency
     elif sched.due_date_mode is DueDateMode.IGNORE:
         due_date = None
 
