@@ -209,21 +209,34 @@ def _preference_cost(
 def _next_block(
     ranked: _RankedTask, remaining: int, splittable: bool, schedule: _Schedule
 ) -> Interval | None:
+    """The earliest block, unless a later one is worth the wait.
+
+    A later block wins when its cost is lower. Cost = free working minutes skipped to reach it
+    (+60 per extra day), minus the hour-preference bonus, plus ``split_penalty_minutes`` when
+    the block is only part of what the task could use in one go (i.e. it splits the task).
+    """
+    cfg = schedule.cfg
     earliest = _earliest_block(ranked, remaining, splittable, schedule)
-    preferences = ranked.task.hour_preference
-    if (
-        earliest is None
-        or preferences is None
-        or not schedule.cfg.preference_strength_minutes
-        or ranked.task.fixed_start is not None
-    ):
+    if earliest is None or ranked.task.fixed_start is not None:
         return earliest
-    best = earliest
-    best_cost = _preference_cost(earliest, 0, preferences, schedule)
+    preferences = ranked.task.hour_preference if cfg.preference_strength_minutes else None
+    penalty = cfg.split_penalty_minutes if splittable else 0
+    # The size the task would get with unlimited room: smaller blocks split it.
+    full = _block_size(remaining, remaining, splittable, cfg) if penalty else 0
+    if preferences is None and earliest.minutes >= full:
+        return earliest
+
+    def cost(block: Interval, delay: float) -> float:
+        value = _preference_cost(block, delay, preferences, schedule) if preferences else delay
+        return value + (penalty if block.minutes < full else 0)
+
+    best, best_cost = earliest, cost(earliest, 0)
     for candidate, delay in _preference_candidates(ranked, earliest, remaining, splittable, schedule):
-        cost = _preference_cost(candidate, delay, preferences, schedule)
-        if cost < best_cost:
-            best, best_cost = candidate, cost
+        if preferences is None and delay >= best_cost:
+            break  # without preferences, cost only grows from here
+        candidate_cost = cost(candidate, delay)
+        if candidate_cost < best_cost:
+            best, best_cost = candidate, candidate_cost
     return best
 
 
