@@ -93,6 +93,8 @@ def _print_report(report, settings: Settings) -> None:
             f"  {start:%a %d.%m %H:%M}–{end:%H:%M}  [{row['status']:<7}] "
             f"P{5 - row['priority']} {row['title']} ({row['chunk']}){deadline}"
         )
+        if row.get("link") and row["chunk"].startswith("1/"):
+            print(f"      ↳ {row['link']}")
     if report.actions:
         print("\nCalendar changes" + (" (not applied)" if report.dry_run else "") + ":")
         for a in report.actions:

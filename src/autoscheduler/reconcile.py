@@ -16,6 +16,7 @@ from math import ceil
 from . import engine
 from .ai import Extensions, FeedbackKind, build_extensions
 from .ai.estimates import AIEstimateService
+from .ai.links import AILinkService, apply_link, event_key
 from .ai.preparations import AIPreparationService
 from .calendar.filters import ignore_reason
 from .config import DeletedEventPolicy, ManualMovePolicy, Settings, WriteBackMode
@@ -127,6 +128,7 @@ class Reconciler:
         feeds: BusySource | None = None,
         ai: AIEstimateService | None = None,
         preparations: AIPreparationService | None = None,
+        links: AILinkService | None = None,
     ) -> None:
         self.settings = settings
         self.db = db
@@ -136,6 +138,8 @@ class Reconciler:
         self.ai = ai
         self._projects: dict[str, str] = {}
         self._remaining_notes: dict[str, str] = {}
+        self._link_notes: dict[str, str] = {}
+        self.links = links if settings.ai.enabled and settings.ai.link_events else None
         self._estimate_rows: dict[str, TaskEstimateRow] = {}
         self.last_model: LearnedModel | None = None
         self.estimators = estimators or default_chain(settings.scheduling)
@@ -167,12 +171,16 @@ class Reconciler:
         self._settle_blocks(now, report, dry)
 
         sched = self.settings.scheduling
+        # From local midnight: the start of the day is harmless for planning and keeps the
+        # event context sent to the AI stable during the day.
+        day_start = local_midnight(now.astimezone(self.tz).date(), self.tz)
         busy_window = Interval(
-            now - timedelta(minutes=sched.buffer_after_events_minutes),
+            min(day_start, now - timedelta(minutes=sched.buffer_after_events_minutes)),
             horizon_end + timedelta(minutes=sched.buffer_before_events_minutes),
         )
-        busy = self._busy_intervals(busy_window, extra_busy, report)
-        plannables, estimates = self._plannable_tasks(now, report)
+        events = self.list_busy_events(busy_window, report)
+        busy = self._busy_intervals(events, extra_busy)
+        plannables, estimates = self._plannable_tasks(now, report, events)
         fixed, existing = self._block_inputs(now, horizon_end)
 
         result = engine.plan(
@@ -459,21 +467,31 @@ class Reconciler:
                 report.warnings.extend(self.feeds.warnings)
         return events
 
-    def _busy_intervals(
-        self, window: Interval, extra: list[Interval], report: CycleReport
-    ) -> list[Interval]:
+    def _busy_intervals(self, events: list[BusyEvent], extra: list[Interval]) -> list[Interval]:
         cal = self.settings.calendar
-        busy = list(extra)
-        for ev in self.list_busy_events(window, report):
-            if ignore_reason(ev, cal) is None:
-                busy.append(ev.interval)
-        return busy
+        return list(extra) + [ev.interval for ev in events if ignore_reason(ev, cal) is None]
+
+    def _context_events(self, events: list[BusyEvent], horizon_end: datetime) -> list[BusyEvent]:
+        """Events worth linking tasks to: blocking ones plus all-day, free and tentative ones
+        (an all-day exam or trip matters), but not those ignored by title or length rules."""
+        cal = self.settings.calendar
+        seen: dict[str, BusyEvent] = {}
+        for ev in events:
+            reason = ignore_reason(ev, cal)
+            if reason not in (None, "all-day", "shown as free", "tentative"):
+                continue
+            if ev.all_day and ev.interval.duration > timedelta(days=3):
+                continue  # semester, holidays and similar spans
+            if ev.interval.start >= horizon_end:
+                continue
+            seen.setdefault(event_key(ev), ev)
+        return sorted(seen.values(), key=lambda ev: (ev.interval.start, ev.summary))
 
     def _task_hash(self, task: TodoistTask) -> str:
         return task_hash(task, ignore_labels={self.settings.todoist.scheduled_label})
 
     def _plannable_tasks(
-        self, now: datetime, report: CycleReport
+        self, now: datetime, report: CycleReport, events: list[BusyEvent] | None = None
     ) -> tuple[list[PlannableTask], dict[str, Estimate]]:
         projects = self.db.project_names()
         self._projects = projects
@@ -502,6 +520,19 @@ class Reconciler:
 
         if self.ai is not None:
             report.warnings.extend(self.ai.refresh([t for t, *_ in candidates], projects))
+        self._link_notes.clear()
+        context_events: dict[str, BusyEvent] = {}
+        if self.links is not None and events:
+            linkable = self._context_events(events, self._horizon_end(now))
+            context_events = {event_key(ev): ev for ev in linkable}
+            report.warnings.extend(
+                self.links.refresh(
+                    [t for t, *_ in candidates if not (t.due_datetime and t.due_datetime > now)],
+                    linkable,  # from local midnight, so the list is stable all day
+                    projects,
+                    today,
+                )
+            )
 
         model = self.learned_model(now)
         self.last_model = model
@@ -534,12 +565,14 @@ class Reconciler:
             blocked = {d for d in (date.fromisoformat(x) for x in skip_dates) if d >= today}
             if len(blocked) != len(skip_dates):
                 self.db.set_task_state(task.id, skip_dates=[d.isoformat() for d in blocked])
-            out.append(
-                build_plannable(
-                    task, estimate, remaining, self.settings, now, blocked,
-                    hour_preference=hour_preference_for(model, context),
-                )
+            plannable = build_plannable(
+                task, estimate, remaining, self.settings, now, blocked,
+                hour_preference=hour_preference_for(model, context),
             )
+            link = self.links.link_for(task, context_events) if self.links else None
+            if link and (note := apply_link(plannable, link, self.settings, now)):
+                self._link_notes[task.id] = note
+            out.append(plannable)
         self.db.save_task_estimates(estimate_rows)
         report.eligible_tasks = len(out)
         return out, estimates
@@ -688,6 +721,7 @@ class Reconciler:
             estimate=estimates.get(task.id),
             extra=extra,
             remaining_note=self._remaining_notes.get(task.id),
+            link_note=self._link_notes.get(task.id),
         )
 
     def _create_event(self, task, interval, index, count, projects, estimates, report, dry):
@@ -806,4 +840,5 @@ class Reconciler:
             "status": str(status),
             "priority": task.priority,
             "deadline": task.deadline.isoformat() if task.deadline else None,
+            "link": self._link_notes.get(task.id),
         }

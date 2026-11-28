@@ -152,6 +152,22 @@ class AIPreparationRow(Base):
     created_at: Mapped[datetime] = mapped_column(UTCDateTime, default=utcnow)
 
 
+class AIEventLinkRow(Base):
+    """The model's answer whether a task depends on a calendar event (see ai/links.py)."""
+
+    __tablename__ = "ai_event_links"
+
+    task_id: Mapped[str] = mapped_column(String, primary_key=True)
+    task_hash: Mapped[str] = mapped_column(String)
+    events_hash: Mapped[str] = mapped_column(String)
+    relation: Mapped[str] = mapped_column(String)  # before | after | none
+    event_uid: Mapped[str] = mapped_column(String, default="")
+    event_start: Mapped[datetime | None] = mapped_column(UTCDateTime, nullable=True)
+    confidence: Mapped[float] = mapped_column(Float, default=0.0)
+    model: Mapped[str] = mapped_column(String)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime, default=utcnow)
+
+
 class TaskEstimateRow(Base):
     __tablename__ = "task_estimates"
 
@@ -481,6 +497,15 @@ class Database:
             return {row.task_id: row for row in s.scalars(select(AIPreparationRow))}
 
     def save_ai_preparations(self, rows: Iterable[AIPreparationRow]) -> None:
+        with self.session() as s:
+            for row in rows:
+                s.merge(row)
+
+    def ai_event_links(self) -> dict[str, AIEventLinkRow]:
+        with self.session() as s:
+            return {row.task_id: row for row in s.scalars(select(AIEventLinkRow))}
+
+    def save_ai_event_links(self, rows: Iterable[AIEventLinkRow]) -> None:
         with self.session() as s:
             for row in rows:
                 s.merge(row)

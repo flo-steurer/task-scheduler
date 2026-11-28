@@ -153,6 +153,7 @@ def event_text(
     chunk_count: int,
     extra: str | None = None,
     remaining_note: str | None = None,
+    link_note: str | None = None,
 ) -> tuple[str, str]:
     """Return (summary, description) for a calendar block."""
     summary = task.content.strip() or "(untitled task)"
@@ -176,6 +177,8 @@ def event_text(
         lines.append(line)
     if remaining_note:
         lines.append(remaining_note)
+    if link_note:
+        lines.append(link_note)
     if task.description.strip():
         desc = task.description.strip()
         lines += ["", desc[:2000] + ("…" if len(desc) > 2000 else "")]
@@ -199,6 +202,7 @@ def make_draft(
     estimate: Estimate | None,
     extra: str | None = None,
     remaining_note: str | None = None,
+    link_note: str | None = None,
 ) -> EventDraft:
     summary, description = event_text(
         task,
@@ -208,6 +212,7 @@ def make_draft(
         chunk_count=chunk_count,
         extra=extra,
         remaining_note=remaining_note,
+        link_note=link_note,
     )
     digest = hashlib.sha256(f"{summary}\x00{description}\x00{task.url}".encode()).hexdigest()[:16]
     return EventDraft(

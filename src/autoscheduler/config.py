@@ -351,6 +351,12 @@ class AIConfig(_Model):
     prepare_horizon_hours: int = Field(48, ge=1)
     prepare_model: str | None = None
     max_preparations_per_cycle: int = Field(10, ge=1)
+    # Link tasks to the calendar events they belong to ("Flight prep" -> before the flight,
+    # "Expense report" -> after the trip). Sends event titles and times (never descriptions,
+    # locations or attendees) of the scheduling horizon to the model.
+    link_events: bool = True
+    link_min_confidence: float = Field(0.7, ge=0, le=1)
+    link_max_events: int = Field(150, ge=1)  # nearest events sent per call
 
 
 class Settings(_Model):

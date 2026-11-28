@@ -12,6 +12,7 @@ from time import monotonic
 
 from .ai.claude_code import ClaudeCodeLLM
 from .ai.estimates import AIDurationEstimator, AIEstimateService
+from .ai.links import AILinkService
 from .ai.preparations import AIPreparationService
 from .calendar import CalDAVGateway, IcsFeedReader
 from .config import Settings
@@ -42,6 +43,7 @@ def build_reconciler(settings: Settings, db: Database) -> Reconciler:
     estimators = default_chain(settings.scheduling)
     ai = None
     preparations = None
+    links = None
     if settings.ai.enabled:
         ai = AIEstimateService(db, ClaudeCodeLLM(settings.ai), settings.ai)
         estimators.append(AIDurationEstimator(ai))
@@ -51,9 +53,12 @@ def build_reconciler(settings: Settings, db: Database) -> Reconciler:
                 cfg.model_copy(update={"model": cfg.prepare_model})
             )
             preparations = AIPreparationService(db, llm, cfg, ai)
+        if settings.ai.link_events:
+            links = AILinkService(db, ai.llm, settings.ai, settings.tz)
     return Reconciler(
         settings, db, todoist, calendar, estimators=estimators, feeds=feeds, ai=ai,
         preparations=preparations,
+        links=links,
     )
 
 

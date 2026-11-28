@@ -106,7 +106,8 @@ server:
 ai:
   # AI duration estimates and task categories via the Claude Code CLI (bundled in the image).
   # Auth: CLAUDE_CODE_OAUTH_TOKEN in .env (Claude Pro/Max subscription, `claude setup-token`)
-  # or ANTHROPIC_API_KEY. Task titles/descriptions are sent to Anthropic; calendars are not.
+  # or ANTHROPIC_API_KEY. Task titles/descriptions are sent to Anthropic, and with link_events
+  # also the titles and times of your upcoming calendar events.
   enabled: false
   model: haiku                  # Claude Code model alias or full model name
   effort: low
@@ -117,3 +118,5 @@ ai:
   prepare_min_minutes: 60
   prepare_horizon_hours: 48
   # prepare_model: sonnet       # default: same as model
+  link_events: true             # tie tasks to events: "Flugvorbereitung" before the flight
+  link_min_confidence: 0.7

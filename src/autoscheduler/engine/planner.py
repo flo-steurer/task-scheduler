@@ -71,6 +71,7 @@ class _RankedTask:
     earliest: datetime
     deadline_end: datetime | None
     today: date
+    latest_end: datetime | None = None
 
 
 def _fits_split(remaining: int, cfg: SchedulingConfig) -> bool:
@@ -123,6 +124,10 @@ def _block_at(
     schedule: _Schedule,
 ) -> Interval | None:
     """Size a block at an aligned start inside a free interval."""
+    if ranked.latest_end is not None:
+        end = min(end, ranked.latest_end)
+        if end <= start:
+            return None
     day = start.astimezone(schedule.tz).date()
     if day in ranked.task.blocked_dates:
         return None
@@ -135,6 +140,8 @@ def _earliest_block(
     ranked: _RankedTask, remaining: int, splittable: bool, schedule: _Schedule
 ) -> Interval | None:
     for free in schedule.free:
+        if ranked.latest_end is not None and free.start >= ranked.latest_end:
+            break
         if free.end <= ranked.earliest:
             continue
         start = _round_up(
@@ -149,14 +156,16 @@ def _earliest_block(
 
 
 def _preference_window_end(ranked: _RankedTask, day: date, schedule: _Schedule) -> datetime:
-    """Cap the search by the configured local-day shift and task urgency."""
+    """Cap the search by the configured local-day shift, task urgency and ``latest_end``."""
     last_day = day + timedelta(days=schedule.cfg.preference_max_shift_days)
     for limit in (ranked.task.due_date, ranked.task.deadline):
         if limit is not None and limit <= ranked.today:
-            return _midnight(day + _DAY, schedule.tz)
+            last_day = day
+            break
         if limit is not None and day <= limit:
             last_day = min(last_day, limit)
-    return _midnight(last_day + _DAY, schedule.tz)
+    end = _midnight(last_day + _DAY, schedule.tz)
+    return end if ranked.latest_end is None else min(end, ranked.latest_end)
 
 
 def _preference_candidates(
@@ -267,6 +276,7 @@ def _reuse_blocks(
             or day in task.blocked_dates
             or interval.duration > schedule.capacity(day)
             or (ranked.deadline_end is not None and interval.end > ranked.deadline_end)
+            or (ranked.latest_end is not None and interval.end > ranked.latest_end)
             or not any(free.start <= interval.start and interval.end <= free.end for free in schedule.free)
         ):
             continue
@@ -275,6 +285,14 @@ def _reuse_blocks(
         remaining -= size
         if remaining == 0:
             break
+
+
+def _deadline_end(task: PlannableTask, tz: ZoneInfo) -> datetime | None:
+    """The earlier of the end of the deadline day and ``latest_end``."""
+    ends = [_utc(task.latest_end)] if task.latest_end else []
+    if task.deadline:
+        ends.append(_midnight(task.deadline + _DAY, tz))
+    return min(ends, default=None)
 
 
 def _missed_deadline(ranked: _RankedTask, placements: Sequence[Placement]) -> bool:
@@ -392,10 +410,14 @@ def plan(
         (
             _RankedTask(
                 task,
-                score_task(task, today, cfg),
+                score_task(
+                    task, today, cfg,
+                    _utc(task.latest_end).astimezone(tz).date() if task.latest_end else None,
+                ),
                 max(start, _utc(task.earliest_start)) if task.earliest_start else start,
-                _midnight(task.deadline + _DAY, tz) if task.deadline else None,
+                _deadline_end(task, tz),
                 today,
+                _utc(task.latest_end) if task.latest_end else None,
             )
             for task in tasks
             if task.duration_minutes > 0
@@ -450,6 +472,8 @@ def plan(
         if minutes < task.duration_minutes:
             if task.task_id in pinned:
                 reason = "Fixed-start block falls outside the scheduling horizon."
+            elif task.latest_end is not None:
+                reason = "Not enough free time before the event it has to be done by."
             elif minutes:
                 reason = "Insufficient eligible time to schedule the remaining minutes within the horizon."
             else:

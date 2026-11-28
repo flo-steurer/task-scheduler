@@ -163,6 +163,8 @@ class PlannableTask:
     # Preference per local hour of day (24 values in [-1, 1]; +1 = preferred, -1 = avoid).
     # None = no preference: the engine then behaves exactly as without preferences.
     hour_preference: tuple[float, ...] | None = None
+    # Hard limit: every block must end by then (e.g. before the event a task prepares for).
+    latest_end: datetime | None = None
 
 
 @dataclass(slots=True)

@@ -193,7 +193,8 @@ The CLI adds about 550 MB to the image. If you don't use AI, build without it:
 
 **Privacy:** task titles, the first 500 characters of descriptions
 (`ai.send_descriptions: false` turns that off), project names and labels are sent to Anthropic.
-Calendar events are not. The CLI runs with all tools disabled and without the scheduler's other
+With [event links](#linking-tasks-to-calendar-events) (on by default), so are the titles and
+times of your upcoming calendar events. The CLI runs with all tools disabled and without the scheduler's other
 secrets in its environment.
 
 ### AI preparation notes
@@ -213,6 +214,32 @@ Notes are generated once per task version, in one batch per cycle (at most
 `ai.max_preparations_per_cycle`). Trivial tasks get no note. The data sent and the failure
 handling are the same as for estimates. Turn notes off with `ai.prepare_notes: false`; use
 `ai.prepare_model: sonnet` for richer notes.
+
+### Linking tasks to calendar events
+
+A task like "Flugvorbereitung" is useless after the flight. With AI enabled, the model also sees
+your upcoming calendar events and links each task that clearly belongs to one of them:
+
+| Link | Examples | Effect on planning |
+|---|---|---|
+| **before** | Flugvorbereitung → flight, Theorie für Abgabegespräch → the meeting, Geschenk für Lisa → her party | Every block ends before the event starts (minus `buffer_before_events_minutes`). The task becomes as urgent as a deadline on that day. If there is not enough free time before the event, the task is listed as unscheduled instead of being planned after it. |
+| **after** | Protokoll Teammeeting → the meeting, Reisekosten abrechnen → the trip | No block before the event ends. |
+
+Most tasks get no link. Only links with a confidence of at least 0.7 (`ai.link_min_confidence`)
+are used. The calendar event shows the link (`Before: Flug VIE → ZRH (Fri 2026-12-04 07:10)`),
+and so does `plan` in the terminal.
+
+* Events considered: everything in your busy calendars and feeds within the planning horizon,
+  including all-day and "free" events (an all-day exam counts), but not events your
+  `ignore_event_titles` / length rules drop, and not all-day spans longer than three days.
+* The answers are cached per task. They are asked again when the task changes, when the event
+  list changes, and once a day. All open tasks go in one call per 25 tasks.
+* If the linked event is moved, the link is dropped until the next answer; if it is deleted, the
+  task plans as before. Tasks with a fixed due time are never linked.
+* A start date (`start_date` mode) on the day of the event, which would leave no room before
+  it, is ignored for a "before" link.
+* **Privacy:** only event titles and start/end times are sent, never descriptions, locations or
+  attendees. Turn it off with `ai.link_events: false`.
 
 ### Learning from your behaviour
 
@@ -409,6 +436,7 @@ The most important settings:
 | `calendar.ics_feeds` | – | Subscription URLs that block time. See [Which calendar events block time](#which-calendar-events-block-time). |
 | `calendar.ignore_event_titles`, `ignore_events_longer_than_hours`, `calendar_rules` | – | Events that should not block time. |
 | `ai.enabled`, `ai.model`, `ai.user_context` | `false`, `haiku`, – | [AI duration estimates](#ai-duration-estimates). |
+| `ai.link_events`, `ai.link_min_confidence` | `true`, `0.7` | [Linking tasks to calendar events](#linking-tasks-to-calendar-events). |
 | `learning.enabled`, `learning.preferred_times` | `true`, – | [Learning from your behaviour](#learning-from-your-behaviour). |
 | `calendar.target_calendar` | `Todoist Schedule` | Calendar owned by the scheduler. Don't put important events there. |
 | `todoist.include_undated` | `false` | Also schedule tasks without due date and deadline. |
