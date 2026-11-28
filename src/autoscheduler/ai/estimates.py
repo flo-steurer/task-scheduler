@@ -48,7 +48,8 @@ Use multiples of 5, between 5 and 480.
 {chr(10).join(f"  - {name}: {desc}" for name, desc in CATEGORIES.items())}
 - confidence: 0 to 1, how sure you are about the minutes.
 
-Titles can be in any language. Use description, project and labels as context. Return exactly \
+Titles can be in any language. Use description, project and labels as context; \
+"glossary" explains abbreviations the person uses. Return exactly \
 one entry per input task, with the same id."""
 
 SCHEMA: dict[str, Any] = {
@@ -77,6 +78,17 @@ KV_BACKOFF_UNTIL = "ai.backoff_until"
 KV_FAILURES = "ai.consecutive_failures"
 MAX_BACKOFF = timedelta(hours=2)
 DESCRIPTION_CHARS = 500
+
+
+def context_fields(cfg: AIConfig) -> dict[str, Any]:
+    """Background sent with every model call: ``about_the_user`` and ``glossary``."""
+    fields: dict[str, Any] = {}
+    if context := cfg.user_context.strip():
+        fields["about_the_user"] = context
+    glossary = {k.strip(): v.strip() for k, v in cfg.glossary.items() if k.strip() and v.strip()}
+    if glossary:
+        fields["glossary"] = glossary
+    return fields
 
 
 def ai_input_hash(task: TodoistTask, send_descriptions: bool = True) -> str:
@@ -119,7 +131,6 @@ class AIEstimateService:
         self.db = db
         self.llm = llm
         self.cfg = cfg
-        self.user_context = cfg.user_context.strip()
         self.clock = clock
         self._cache: dict[str, tuple[str, AIEstimate]] = {}
         self._load()
@@ -162,9 +173,7 @@ class AIEstimateService:
             if task.labels:
                 item["labels"] = list(task.labels)
             items.append(item)
-        payload: dict[str, Any] = {"tasks": items}
-        if self.user_context:
-            payload["about_the_user"] = self.user_context
+        payload: dict[str, Any] = {"tasks": items, **context_fields(self.cfg)}
         return json.dumps(payload, ensure_ascii=False)
 
     def refresh(self, tasks: Sequence[TodoistTask], projects: dict[str, str]) -> list[str]:

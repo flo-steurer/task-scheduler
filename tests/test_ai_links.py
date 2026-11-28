@@ -261,3 +261,19 @@ def test_context_stays_cached_while_the_day_passes():
     report = rec.run_cycle(dry_run=True)
     assert len(llm.calls) == 1
     assert prep_rows(report) and not prep_rows(report)[0]["link"]  # started → unlinked
+
+
+def test_glossary_is_sent_and_editing_it_asks_again():
+    llm = LinkLLM()
+    svc, _, _ = service(llm, glossary={"UE": "Übung (exercise class)", " ": "x"},
+                        user_context="Student in Wien")
+    tasks = [task("1", "Statistik Übung")]
+    ue = event("Statistik UE", "14:00", "15:30")
+    svc.refresh(tasks, [ue], {}, TODAY)
+    assert llm.calls[0]["glossary"] == {"UE": "Übung (exercise class)"}
+    assert llm.calls[0]["about_the_user"] == "Student in Wien"
+    svc.refresh(tasks, [ue], {}, TODAY)
+    assert len(llm.calls) == 1
+    svc.cfg = svc.cfg.model_copy(update={"glossary": {"UE": "Übung", "VO": "Vorlesung"}})
+    svc.refresh(tasks, [ue], {}, TODAY)
+    assert len(llm.calls) == 2

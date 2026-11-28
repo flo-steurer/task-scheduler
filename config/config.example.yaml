@@ -113,6 +113,9 @@ ai:
   effort: low
   send_descriptions: true       # include the first 500 characters of task descriptions
   user_context: ""              # optional, e.g. "University student; commute by bike"
+  glossary: {}                  # your abbreviations, sent with every AI call, e.g.
+  #   UE: Übung (exercise class; the exercise sheet is due before it)
+  #   VO: Vorlesung (lecture)
   max_tasks_per_cycle: 50
   prepare_notes: true           # AI preparation note in events of longer upcoming tasks
   prepare_min_minutes: 60

@@ -31,7 +31,7 @@ from ..config import AIConfig, Settings
 from ..db import AIEventLinkRow, Database
 from ..domain import BusyEvent, PlannableTask, TodoistTask
 from .claude_code import LLMError, StructuredLLM
-from .estimates import DESCRIPTION_CHARS, MAX_BACKOFF, ai_input_hash
+from .estimates import DESCRIPTION_CHARS, MAX_BACKOFF, ai_input_hash, context_fields
 
 log = logging.getLogger(__name__)
 
@@ -55,7 +55,9 @@ Link only when title, description, project or due date clearly refer to that eve
 trip, flight, exam, course, person, meeting or occasion). Shared generic words are not enough. \
 If several occurrences match (e.g. a weekly lecture), pick the occurrence that fits the task \
 best, usually the next one, taking the task's due date into account. Titles can be in any \
-language.
+language and often use abbreviations: "glossary" explains the person's own (e.g. course types \
+or event codes), "about_the_user" gives background. A task named after a course type (e.g. an \
+exercise sheet) usually belongs before the next event of that type for the same course.
 
 Return exactly one entry per input task with the same id: "event" is the event id, or "" for \
 "none"; "confidence" is 0 to 1."""
@@ -119,7 +121,6 @@ class AILinkService:
         self.cfg = cfg
         self.tz = tz
         self.clock = clock
-        self.user_context = cfg.user_context.strip()
         self._rows: dict[str, AIEventLinkRow] = db.ai_event_links()
 
     # ------------------------------------------------------------------ hashing
@@ -147,9 +148,12 @@ class AILinkService:
             items.append(item)
         return items
 
-    @staticmethod
-    def _events_hash(today: date, events_payload: list[dict[str, Any]]) -> str:
-        raw = json.dumps([today.isoformat(), events_payload], sort_keys=True, ensure_ascii=False)
+    def _events_hash(self, today: date, events_payload: list[dict[str, Any]]) -> str:
+        # Includes the background, so editing user_context or glossary asks again.
+        raw = json.dumps(
+            [today.isoformat(), events_payload, context_fields(self.cfg)],
+            sort_keys=True, ensure_ascii=False,
+        )
         return hashlib.sha256(raw.encode()).hexdigest()[:16]
 
     # ------------------------------------------------------------------ backoff
@@ -262,8 +266,7 @@ class AILinkService:
             "events": events_payload,
             "tasks": items,
         }
-        if self.user_context:
-            payload["about_the_user"] = self.user_context
+        payload.update(context_fields(self.cfg))
         return json.dumps(payload, ensure_ascii=False)
 
     def link_for(self, task: TodoistTask, events: dict[str, BusyEvent]) -> EventLink | None:

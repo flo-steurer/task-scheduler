@@ -238,6 +238,16 @@ and so does `plan` in the terminal.
   task plans as before. Tasks with a fixed due time are never linked.
 * A start date (`start_date` mode) on the day of the event, which would leave no room before
   it, is ignored for a "before" link.
+* **Abbreviations:** tell the model what your calendar titles mean with `ai.glossary`. It is
+  sent with every AI call (estimates, notes, links), and editing it re-checks all links:
+
+  ```yaml
+  ai:
+    user_context: "Student at TU Wien"
+    glossary:
+      UE: "Übung (exercise class; the exercise sheet is due before it)"
+      VO: "Vorlesung (lecture)"
+  ```
 * **Privacy:** only event titles and start/end times are sent, never descriptions, locations or
   attendees. Turn it off with `ai.link_events: false`.
 
@@ -436,6 +446,7 @@ The most important settings:
 | `calendar.ics_feeds` | – | Subscription URLs that block time. See [Which calendar events block time](#which-calendar-events-block-time). |
 | `calendar.ignore_event_titles`, `ignore_events_longer_than_hours`, `calendar_rules` | – | Events that should not block time. |
 | `ai.enabled`, `ai.model`, `ai.user_context` | `false`, `haiku`, – | [AI duration estimates](#ai-duration-estimates). |
+| `ai.glossary` | `{}` | Your abbreviations for all AI calls, e.g. `UE: Übung`. |
 | `ai.link_events`, `ai.link_min_confidence` | `true`, `0.7` | [Linking tasks to calendar events](#linking-tasks-to-calendar-events). |
 | `learning.enabled`, `learning.preferred_times` | `true`, – | [Learning from your behaviour](#learning-from-your-behaviour). |
 | `calendar.target_calendar` | `Todoist Schedule` | Calendar owned by the scheduler. Don't put important events there. |

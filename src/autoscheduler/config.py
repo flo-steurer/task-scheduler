@@ -346,6 +346,8 @@ class AIConfig(_Model):
     send_descriptions: bool = True  # include task descriptions (first 500 chars) in prompts
     # Optional background that improves estimates, e.g. "Student, slow reader, owns a car".
     user_context: str = ""
+    # Abbreviations and terms used in task and event titles, e.g. {"UE": "Übung (exercise class)"}.
+    glossary: dict[str, str] = Field(default_factory=dict)
     prepare_notes: bool = True
     prepare_min_minutes: int = Field(60, ge=1)
     prepare_horizon_hours: int = Field(48, ge=1)
