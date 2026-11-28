@@ -266,13 +266,22 @@ def test_partial_placement_keeps_scheduled_minutes_when_horizon_is_too_short() -
 
 
 def test_stable_reuse_keeps_existing_block_and_reindexes_chronologically() -> None:
+    task = PlannableTask("a", "Task", 120)
+    saved = ExistingBlock(8, "a", 0, daytime("10:00", "11:30"), locked=False)
+    result = plan([task], [], [saved], config(max_block_minutes=90), VIENNA, NOW)
+    assert result.placements == [
+        Placement("a", 0, daytime("08:00", "08:30")),
+        Placement("a", 1, saved.interval, reused_block_id=8),
+    ]
+
+
+def test_undersized_block_is_replanned_instead_of_adding_a_fragment() -> None:
+    # The task grew from 30 to 90 minutes (e.g. after a missed block): keeping the 30-minute
+    # block would split the task, so it is planned afresh as one block.
     task = PlannableTask("a", "Task", 90)
     saved = ExistingBlock(8, "a", 0, daytime("10:00", "10:30"), locked=False)
     result = plan([task], [], [saved], config(), VIENNA, NOW)
-    assert result.placements == [
-        Placement("a", 0, daytime("08:00", "09:00")),
-        Placement("a", 1, saved.interval, reused_block_id=8),
-    ]
+    assert result.placements == [Placement("a", 0, daytime("08:00", "09:30"))]
 
 
 @pytest.mark.parametrize("invalidated_by", ["busy", "locked", "disabled", "earliest", "blocked", "fixed"])

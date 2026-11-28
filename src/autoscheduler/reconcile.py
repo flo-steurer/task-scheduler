@@ -210,6 +210,12 @@ class Reconciler:
         return report
 
     # ------------------------------------------------------------------ helpers
+    def _frozen_until(self, now: datetime) -> datetime:
+        """Blocks starting before this are kept where they are. New blocks are only placed after
+        the lead time, so a block about to start must not be moved: it would be pushed back on
+        every cycle and never start."""
+        return now + timedelta(minutes=self.settings.scheduling.lead_time_minutes)
+
     def _horizon_end(self, now: datetime) -> datetime:
         today = now.astimezone(self.tz).date()
         end_day = today + timedelta(days=self.settings.scheduling.horizon_days + 1)
@@ -499,9 +505,10 @@ class Reconciler:
         user_id = self.db.get_kv(KV_USER_ID)
         today = now.astimezone(self.tz).date()
         committed: dict[str, int] = defaultdict(int)
+        frozen = self._frozen_until(now)
         for block in self.db.active_blocks():
             # Locked, ongoing and just-ended (within grace period) blocks cover work time.
-            if block.status == BlockStatus.LOCKED or block.start <= now:
+            if block.status == BlockStatus.LOCKED or block.start <= frozen:
                 committed[block.task_id] += block.interval.minutes
 
         self._remaining_notes.clear()
@@ -599,7 +606,7 @@ class Reconciler:
                     statuses=(*ACTIVE_BLOCK_STATUSES, BlockStatus.DONE),
                     start_at=reported_at,
                 )
-                if block.start <= now or block.status == BlockStatus.LOCKED
+                if block.start <= self._frozen_until(now) or block.status == BlockStatus.LOCKED
             )
 
         missed_minutes = 0
@@ -632,7 +639,7 @@ class Reconciler:
         for block in self.db.active_blocks():
             if block.end <= now or block.start >= horizon_end:
                 continue
-            if block.status == BlockStatus.LOCKED or block.start <= now:
+            if block.status == BlockStatus.LOCKED or block.start <= self._frozen_until(now):
                 fixed.append(block.interval)
             else:
                 existing.append(
@@ -659,7 +666,7 @@ class Reconciler:
         for block in self.db.active_blocks():
             if block.end <= now:
                 continue
-            if block.status == BlockStatus.PLANNED and block.start > now:
+            if block.status == BlockStatus.PLANNED and block.start > self._frozen_until(now):
                 movable[block.task_id].append(block)
             else:
                 pinned[block.task_id].append(block)

@@ -356,3 +356,19 @@ def test_completion_right_before_the_daily_full_sync_is_not_mistaken_for_deletio
     assert report.full_sync
     assert report.completed == ["A"]
     assert db.get_task("A").checked and not db.get_task("A").is_deleted
+
+
+def test_block_about_to_start_is_not_pushed_back_every_cycle(env):
+    """Regression: a block inside the lead time used to be moved later on every cycle, so it
+    never started and was chopped into fragments."""
+    settings, db, todoist, cal, clock, rec = env
+    todoist.put(task("A", 90))
+    clock.now = local(0, 8, 50)
+    rec.run_cycle()
+    [first] = cal.by_task("A")
+    assert first.interval == Interval(local(0, 9), local(0, 10, 30))
+    for minutes in (52, 55, 58, 60, 65):  # cycles right before and after the start
+        clock.now = local(0, 8) + timedelta(minutes=minutes)
+        report = rec.run_cycle()
+        assert [e.interval for e in cal.by_task("A")] == [first.interval]
+        assert report.counts() == {}

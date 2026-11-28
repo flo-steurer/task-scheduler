@@ -265,6 +265,9 @@ def _reuse_blocks(
         size = interval.minutes
         if (
             size <= 0
+            # A block smaller than what the task can use in one go would leave a fragment
+            # (e.g. after the remaining time grew); plan the task afresh instead.
+            or (splittable and size < _block_size(remaining, remaining, True, cfg))
             or interval.duration != size * _MINUTE
             or size > remaining
             or (not splittable and size != remaining)
