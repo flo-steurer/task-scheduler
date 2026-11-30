@@ -200,3 +200,5 @@ class PlanResult:
     warnings: list[str] = field(default_factory=list)
     # task_id -> True if the plan finishes after the task's deadline
     deadline_misses: dict[str, date] = field(default_factory=dict)
+    # task_id -> due date for tasks with a placement past the due day
+    due_date_slips: dict[str, date] = field(default_factory=dict)

@@ -133,7 +133,10 @@ def _estimate(estimate: TaskEstimateRow | None, block: BlockRow, task: TodoistTa
 
 
 def _schedule(
-    service: SchedulerService, now: datetime, task_for: Callable[[str], TodoistTask | None]
+    service: SchedulerService,
+    now: datetime,
+    task_for: Callable[[str], TodoistTask | None],
+    plan: list[dict],
 ) -> str:
     tz = service.settings.tz
     today = now.astimezone(tz).date()
@@ -143,6 +146,11 @@ def _schedule(
         chunk_counts[block.task_id] = max(chunk_counts[block.task_id], block.chunk_index + 1)
     projects = service.db.project_names()
     estimates = service.db.task_estimates()
+    late_blocks = {
+        (row["task_id"], row["start"], row["end"]): row["late"]
+        for row in plan
+        if row.get("late")
+    }
     days: dict[int, list[str]] = defaultdict(list)
     for block in active:
         start, end = block.start.astimezone(tz), block.end.astimezone(tz)
@@ -161,6 +169,8 @@ def _schedule(
         chunks = chunk_counts[block.task_id]
         if chunks > 1:
             badges.append(f"Chunk {block.chunk_index + 1}/{chunks}")
+        if late := late_blocks.get((block.task_id, start.isoformat(), end.isoformat())):
+            badges.append(f"⚠ After due date · {late}")
         pills = " ".join(f'<span class="pill">{escape(badge)}</span>' for badge in badges)
         end_label = end.strftime("%H:%M" if end.date() == start.date() else "%a %H:%M")
         estimate = escape(_estimate(estimates.get(block.task_id), block, task))
@@ -266,7 +276,7 @@ def _dashboard(
 <form action="/ui/run" method="post"><button>Plan now</button></form>
 <form action="/ui/preview" method="post"><button>Preview</button></form>
 </div>{flash}{preview_section}
-{_schedule(service, now, task_for)}
+{_schedule(service, now, task_for, summary.get("plan", []))}
 <section><h2>Needs attention</h2>{_attention(summary, task_for, latest.error if latest else None)}
 </section><section><h2>Learned</h2>{_learned(service, now)}</section></main>
 <footer><small>v{escape(__version__)}</small><a href="/docs">API docs</a>

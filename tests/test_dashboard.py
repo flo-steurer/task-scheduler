@@ -93,6 +93,7 @@ def test_dashboard_renders_local_days_and_attention(monkeypatch):
             )
         ]
     )
+    plan = []
     for day, task_id in enumerate("abc"):
         start = now + timedelta(days=day, minutes=-10)
         end = start + timedelta(minutes=30)
@@ -107,6 +108,14 @@ def test_dashboard_renders_local_days_and_attention(monkeypatch):
                 status=BlockStatus.LOCKED if day == 0 else BlockStatus.PLANNED,
             )
         )
+        plan.append(
+            {
+                "task_id": task_id,
+                "start": start.astimezone(service.settings.tz).isoformat(),
+                "end": end.astimezone(service.settings.tz).isoformat(),
+                "late": "2026-11-28" if task_id == "c" else None,
+            }
+        )
     run = service.db.start_run("api", False)
     service.db.finish_run(
         run,
@@ -115,6 +124,7 @@ def test_dashboard_renders_local_days_and_attention(monkeypatch):
             "warnings": ["Warning <here>"],
             "unscheduled": [{"task_id": "b", "reason": "No capacity"}],
             "deadline_misses": {"c": "2026-11-28"},
+            "plan": plan,
         },
     )
 
@@ -134,6 +144,7 @@ def test_dashboard_renders_local_days_and_attention(monkeypatch):
     assert page.index("<h2>Today") < page.index("&lt;script&gt;today") < page.index("<h2>Tomorrow")
     assert page.index("<h2>Tomorrow") < page.index("Tomorrow task") < page.index("Later this week")
     assert "<script>" not in page
+    assert page.count('<span class="pill">⚠ After due date · 2026-11-28</span>') == 1
     for item in (
         "Later task",
         "Locked",

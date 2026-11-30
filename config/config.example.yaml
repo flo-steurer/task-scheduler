@@ -76,6 +76,7 @@ scheduling:
   # target_date   = on the due date; earlier if that day is full, later only if nothing else fits
   # ignore        = due date is not used
   due_date_mode: soft_deadline
+  mark_late_blocks: true        # prefix titles with ⚠ when a task is planned past its due date
   respect_due_times: true       # due with a time → block at exactly that time
   manual_move_policy: lock      # lock | ignore
   deleted_event_policy: skip_day  # reschedule | skip_day | unschedule

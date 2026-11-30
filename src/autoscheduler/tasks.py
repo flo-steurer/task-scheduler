@@ -154,6 +154,8 @@ def event_text(
     extra: str | None = None,
     remaining_note: str | None = None,
     link_note: str | None = None,
+    due_date_slip: date | None = None,
+    mark_late_blocks: bool = True,
 ) -> tuple[str, str]:
     """Return (summary, description) for a calendar block."""
     summary = task.content.strip() or "(untitled task)"
@@ -167,6 +169,10 @@ def event_text(
         lines.append(f"Deadline: {task.deadline.isoformat()}")
     if task.due_string or task.due_date:
         lines.append(f"Due: {task.due_string or task.due_date}")
+    if due_date_slip is not None:
+        lines.append(f"⚠ After due date ({due_date_slip:%a %Y-%m-%d}).")
+        if mark_late_blocks:
+            summary = f"⚠ {summary}"
     if estimate:
         source = "AI estimate" if estimate.source == "ai" else estimate.source
         if estimate.adjustment:
@@ -204,6 +210,8 @@ def make_draft(
     extra: str | None = None,
     remaining_note: str | None = None,
     link_note: str | None = None,
+    due_date_slip: date | None = None,
+    mark_late_blocks: bool = True,
 ) -> EventDraft:
     summary, description = event_text(
         task,
@@ -214,6 +222,8 @@ def make_draft(
         extra=extra,
         remaining_note=remaining_note,
         link_note=link_note,
+        due_date_slip=due_date_slip,
+        mark_late_blocks=mark_late_blocks,
     )
     # Changing the event timezone refreshes existing calendar blocks in place.
     digest = hashlib.sha256(

@@ -15,7 +15,7 @@ import argparse
 import logging
 import signal
 import sys
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 
 from . import __version__
 from .config import Settings, load_settings
@@ -85,9 +85,15 @@ def cmd_serve(settings: Settings, db: Database, args: argparse.Namespace) -> int
 def _print_report(report, settings: Settings) -> None:
     tz = settings.tz
     print(f"\n{'DRY RUN – ' if report.dry_run else ''}{len(report.plan)} upcoming blocks:")
+    late_finishes: dict[str, tuple[datetime, str]] = {}
     for row in report.plan:
         start = datetime.fromisoformat(row["start"])
         end = datetime.fromisoformat(row["end"])
+        task_id = row["task_id"]
+        if task_id in report.due_date_slips and (
+            task_id not in late_finishes or end > late_finishes[task_id][0]
+        ):
+            late_finishes[task_id] = (end, row["title"])
         deadline = f"  ⚑ {row['deadline']}" if row["deadline"] else ""
         print(
             f"  {start:%a %d.%m %H:%M}–{end:%H:%M}  [{row['status']:<7}] "
@@ -104,6 +110,10 @@ def _print_report(report, settings: Settings) -> None:
         print(f"  ! unscheduled {u['task_id']}: {u['reason']}")
     for task_id, deadline in report.deadline_misses.items():
         print(f"  ! deadline at risk {task_id}: {deadline}")
+    for task_id, (end, title) in late_finishes.items():
+        due = date.fromisoformat(report.due_date_slips[task_id])
+        last_work = (end.astimezone(UTC) - timedelta(microseconds=1)).astimezone(tz)
+        print(f"  ! after due date {title}: due {due:%a %d.%m}, planned {last_work:%a %d.%m}")
     for w in report.warnings:
         print(f"  warning: {w}")
     for e in report.errors:

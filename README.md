@@ -70,6 +70,13 @@ Todoist has two separate fields, and the scheduler treats them differently:
 * A due date **with a time** (e.g. "Thu 15:30") is placed exactly at that time when
   `respect_due_times: true`.
 
+When a task has a due date of today or later and any planned block runs past the end of
+that local day, all of its blocks get an *After due date* note and a ⚠ in their calendar
+titles. The CLI report and dashboard also flag the slip. This applies to tasks without a
+fixed start in `soft_deadline`, `start_date`, and `target_date` modes. Set
+`scheduling.mark_late_blocks: false` to hide the title prefix while keeping the note and
+reporting.
+
 Which tasks get scheduled at all:
 
 * Tasks with **neither a due date nor a deadline** are skipped (`include_undated: false`).
@@ -447,6 +454,7 @@ The most important settings:
 | `scheduling.missed_grace_minutes` | 60 | After a block ends, how long you have to tick off the task before it is rescheduled. |
 | `scheduling.missed_block_credit`, `max_missed_credit_fraction` | 0.5, 0.5 | Share of a missed block counted as done, and the cap as a share of the estimate. `0` = reschedule the full duration. |
 | `scheduling.due_date_mode` | `soft_deadline` | `soft_deadline`, `start_date`, `target_date` or `ignore`. See [Due date vs. deadline](#due-date-vs-deadline). |
+| `scheduling.mark_late_blocks` | `true` | Prefix calendar titles with ⚠ when a task is planned past its due date. |
 | `scheduling.manual_move_policy` | `lock` | `lock` = dragged blocks stay put. `ignore` = they may be moved again. |
 | `scheduling.deleted_event_policy` | `skip_day` | `reschedule`, `skip_day`, or `unschedule` (until the task changes). |
 | `calendar.busy_calendars` | all | Which calendars block time. `ignore_calendars` excludes some. |

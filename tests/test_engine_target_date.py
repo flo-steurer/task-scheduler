@@ -3,6 +3,8 @@
 from datetime import UTC, date, datetime, timedelta
 from zoneinfo import ZoneInfo
 
+import pytest
+
 from autoscheduler.config import SchedulingConfig
 from autoscheduler.domain import ExistingBlock, Interval, PlannableTask
 from autoscheduler.engine import plan
@@ -56,6 +58,7 @@ def test_planned_on_the_due_date_not_today() -> None:
     result = plan([task], [], [], config(), VIENNA, NOW)
     assert days_of(result, "a") == [THU]
     assert result.placements[0].interval.start == local(THU, "09:00")
+    assert result.due_date_slips == {}
 
 
 def test_soft_deadline_mode_still_plans_as_early_as_possible() -> None:
@@ -68,13 +71,47 @@ def test_full_due_date_moves_to_the_closest_earlier_day() -> None:
     task = PlannableTask("a", "Task", 60, due_date=THU)
     result = plan([task], [whole_day(THU)], [], config(), VIENNA, NOW)
     assert days_of(result, "a") == [THU - timedelta(days=1)]
+    assert result.due_date_slips == {}
 
 
-def test_later_only_when_nothing_earlier_fits() -> None:
+@pytest.mark.parametrize(
+    ("mode", "slips"),
+    [
+        ("target_date", {"a": THU}),
+        ("soft_deadline", {"a": THU}),
+        ("start_date", {"a": THU}),
+        ("ignore", {}),
+    ],
+)
+def test_unavailable_due_date_is_reported_by_mode(mode, slips) -> None:
     task = PlannableTask("a", "Task", 60, due_date=THU)
     busy = [whole_day(MONDAY + timedelta(days=d)) for d in range(4)]
-    result = plan([task], busy, [], config(), VIENNA, NOW)
+    result = plan([task], busy, [], config(due_date_mode=mode), VIENNA, NOW)
     assert days_of(result, "a") == [FRI]
+    assert result.due_date_slips == slips
+    assert result.deadline_misses == {}
+
+
+def test_placement_after_due_day_is_checked_in_local_time() -> None:
+    tuesday = MONDAY + timedelta(days=1)
+    task = PlannableTask("a", "Task", 30, due_date=MONDAY)
+    cfg = config(working_hours={"tue": ["00:00-01:00"]})
+    result = plan([task], [], [], cfg, VIENNA, NOW)
+    assert days_of(result, "a") == [tuesday]
+    assert result.placements[0].interval.end.date() == MONDAY  # UTC is still Monday
+    assert result.due_date_slips == {"a": MONDAY}
+
+    # The due date has already passed in Vienna even though it is still Monday in UTC.
+    result = plan([task], [], [], cfg, VIENNA, local(tuesday, "00:00"))
+    assert days_of(result, "a") == [tuesday]
+    assert result.due_date_slips == {}
+
+
+def test_fixed_start_after_due_date_does_not_count_as_a_slip() -> None:
+    task = PlannableTask("a", "Task", 60, due_date=THU, fixed_start=local(FRI, "10:00"))
+    result = plan([task], [], [], config(), VIENNA, NOW)
+    assert days_of(result, "a") == [FRI]
+    assert result.due_date_slips == {}
 
 
 def test_whole_block_on_an_earlier_day_beats_splitting_the_due_date() -> None:
@@ -89,6 +126,7 @@ def test_overdue_task_targets_today() -> None:
     task = PlannableTask("a", "Task", 60, due_date=MONDAY - timedelta(days=3))
     result = plan([task], [], [], config(), VIENNA, NOW)
     assert days_of(result, "a") == [MONDAY]
+    assert result.due_date_slips == {}
 
 
 def test_earlier_deadline_or_event_wins_over_the_due_date() -> None:
@@ -115,3 +153,4 @@ def test_due_after_the_horizon_is_not_planned_yet() -> None:
     result = plan([task], [], [], config(horizon_days=7), VIENNA, NOW)
     assert result.placements == []
     assert [u.task_id for u in result.unscheduled] == ["a"]
+    assert result.due_date_slips == {}

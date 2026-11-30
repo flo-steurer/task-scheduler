@@ -567,5 +567,15 @@ def plan(
         if task.deadline is not None and _missed_deadline(entry, chunks):
             result.deadline_misses[task.task_id] = task.deadline
             result.warnings.append(f"Task {task.task_id} misses its deadline of {task.deadline}.")
+        due_date = task.due_date
+        if (
+            cfg.due_date_mode is not DueDateMode.IGNORE
+            and task.fixed_start is None
+            and due_date is not None
+            and today <= due_date < date.max
+        ):
+            due_end = _midnight(due_date + _DAY, tz)
+            if any(chunk.interval.end > due_end for chunk in chunks):
+                result.due_date_slips[task.task_id] = due_date
     result.placements.sort(key=lambda chunk: (chunk.interval.start, chunk.task_id))
     return result

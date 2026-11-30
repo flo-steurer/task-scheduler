@@ -228,6 +228,7 @@ class SchedulingConfig(_Model):
     granularity_minutes: int = Field(5, ge=1, le=60)  # start times are rounded up to this
     lead_time_minutes: int = Field(10, ge=0)  # never schedule sooner than now + lead
     due_date_mode: DueDateMode = DueDateMode.SOFT_DEADLINE
+    mark_late_blocks: bool = True  # prefix calendar titles when a task slips past its due date
     respect_due_times: bool = True  # tasks with a due *time* are placed exactly at that time
     manual_move_policy: ManualMovePolicy = ManualMovePolicy.LOCK
     deleted_event_policy: DeletedEventPolicy = DeletedEventPolicy.SKIP_DAY

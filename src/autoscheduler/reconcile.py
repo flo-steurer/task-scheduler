@@ -101,6 +101,7 @@ class CycleReport:
     warnings: list[str] = field(default_factory=list)
     errors: list[str] = field(default_factory=list)
     plan: list[dict] = field(default_factory=list)
+    due_date_slips: dict[str, str] = field(default_factory=dict)
 
     def counts(self) -> dict[str, int]:
         c: dict[str, int] = defaultdict(int)
@@ -196,6 +197,7 @@ class Reconciler:
         )
         report.warnings += result.warnings
         report.deadline_misses = {k: v.isoformat() for k, v in result.deadline_misses.items()}
+        report.due_date_slips = {k: v.isoformat() for k, v in result.due_date_slips.items()}
         report.unscheduled = [
             {"task_id": u.task_id, "reason": u.reason, "scheduled_minutes": u.scheduled_minutes}
             for u in result.unscheduled
@@ -684,7 +686,9 @@ class Reconciler:
             for index, (_, item) in enumerate(slots):
                 if task is None or not task.is_open:
                     break
-                report.plan.append(self._plan_row(task, item, index, count))
+                report.plan.append(
+                    self._plan_row(task, item, index, count, report.due_date_slips.get(task_id))
+                )
                 if isinstance(item, BlockRow):  # pinned: refresh text only
                     self._ensure_event(
                         task, item, item.interval, index, count, projects, estimates, report, dry
@@ -712,12 +716,13 @@ class Reconciler:
                                block.end, block.uid, "no longer planned")
                     )
 
-    def _draft(self, task, uid, interval, index, count, projects, estimates):
+    def _draft(self, task, uid, interval, index, count, projects, estimates, report: CycleReport):
         extra = None
         try:
             extra = self.ext.preparer.prepare(task)
         except Exception:
             log.exception("task preparer failed for %s", task.id)
+        late = report.due_date_slips.get(task.id)
         return make_draft(
             uid=uid,
             task=task,
@@ -730,11 +735,13 @@ class Reconciler:
             extra=extra,
             remaining_note=self._remaining_notes.get(task.id),
             link_note=self._link_notes.get(task.id),
+            due_date_slip=date.fromisoformat(late) if late else None,
+            mark_late_blocks=self.settings.scheduling.mark_late_blocks,
         )
 
     def _create_event(self, task, interval, index, count, projects, estimates, report, dry):
         uid = new_uid(task.id)
-        draft = self._draft(task, uid, interval, index, count, projects, estimates)
+        draft = self._draft(task, uid, interval, index, count, projects, estimates, report)
         report.actions.append(
             Action("create", task.id, task.content, interval.start, interval.end, uid)
         )
@@ -764,7 +771,7 @@ class Reconciler:
     def _ensure_event(
         self, task, block: BlockRow, interval, index, count, projects, estimates, report, dry
     ):
-        draft = self._draft(task, block.uid, interval, index, count, projects, estimates)
+        draft = self._draft(task, block.uid, interval, index, count, projects, estimates, report)
         moved = not _same(interval, block.interval)
         if not moved and draft.content_hash == block.content_hash:
             return
@@ -830,7 +837,9 @@ class Reconciler:
                 report.errors.append(f"label write-back failed for {task.id}: {exc}")
 
     # ------------------------------------------------------------------ views
-    def _plan_row(self, task: TodoistTask, item: object, index: int, count: int) -> dict:
+    def _plan_row(
+        self, task: TodoistTask, item: object, index: int, count: int, late: str | None
+    ) -> dict:
         if isinstance(item, BlockRow):
             interval, status = item.interval, item.status
             if status == BlockStatus.PLANNED:
@@ -848,5 +857,6 @@ class Reconciler:
             "status": str(status),
             "priority": task.priority,
             "deadline": task.deadline.isoformat() if task.deadline else None,
+            "late": late,
             "link": self._link_notes.get(task.id),
         }

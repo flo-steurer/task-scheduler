@@ -9,6 +9,7 @@ from zoneinfo import ZoneInfo
 
 import pytest
 
+from autoscheduler.__main__ import _print_report
 from autoscheduler.calendar import build_event_ics, parse_managed_events
 from autoscheduler.config import DueDateMode, Settings
 from autoscheduler.db import Database
@@ -204,6 +205,49 @@ def test_title_change_refreshes_event_text(env):
     assert report.counts() == {"refresh": 1}
     (ev,) = cal.by_task("A")
     assert cal.drafts[ev.href].summary == "Renamed"
+
+
+def test_due_date_slip_refreshes_all_chunks_and_is_reported(env, capsys):
+    settings, _, todoist, cal, _, rec = env
+    due = date(2026, 11, 30)
+    todoist.put(task("A", 180, due_date=due))
+    cal.add_busy(local(0, 10, 35), local(0, 17))
+    settings.scheduling.due_date_mode = DueDateMode.IGNORE
+    rec.run_cycle()
+    before = cal.by_task("A")
+    assert [event.interval.start.astimezone(VIE).date() for event in before] == [
+        due,
+        due + timedelta(days=1),
+    ]
+
+    settings.scheduling.due_date_mode = DueDateMode.TARGET_DATE
+    report = rec.run_cycle()
+    assert report.counts() == {"refresh": 2}
+    assert report.due_date_slips == {"A": due.isoformat()}
+    assert report.deadline_misses == {}
+    assert [row["late"] for row in report.plan] == [due.isoformat()] * 2
+    note = "⚠ After due date (Mon 2026-11-30)."
+    for index, event in enumerate(cal.by_task("A"), start=1):
+        prior = before[index - 1]
+        assert event.uid == prior.uid
+        assert event.content_hash != prior.content_hash
+        draft = cal.drafts[event.href]
+        assert draft.summary == f"⚠ Task A ({index}/2)"
+        assert note in draft.description
+
+    _print_report(report, settings)
+    output = capsys.readouterr().out
+    assert output.count("! after due date Task A: due Mon 30.11, planned Tue 01.12") == 1
+    assert rec.run_cycle().actions == []
+
+    settings.scheduling.mark_late_blocks = False
+    report = rec.run_cycle()
+    assert report.counts() == {"refresh": 2}
+    assert report.due_date_slips == {"A": due.isoformat()}
+    for index, event in enumerate(cal.by_task("A"), start=1):
+        draft = cal.drafts[event.href]
+        assert draft.summary == f"Task A ({index}/2)"
+        assert note in draft.description
 
 
 def test_lost_database_adopts_existing_events(env):
