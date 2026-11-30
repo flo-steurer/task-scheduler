@@ -1,3 +1,4 @@
+from dataclasses import replace
 from datetime import UTC, datetime
 from textwrap import dedent
 from zoneinfo import ZoneInfo
@@ -82,12 +83,18 @@ def test_build_and_parse_managed_event_round_trip(
     assert managed.interval == draft.interval
     assert managed.interval.start.tzinfo is UTC
     assert managed.summary == "Task · Plan, then write"
+    assert managed.description == draft.description
+    assert managed.url == draft.url
     assert managed.task_id == "task-42"
     assert managed.chunk_index == 2
     assert managed.content_hash == "hash"
 
     [busy] = parse_busy_events(ics, "Work", draft.interval, ZoneInfo("UTC"))
     assert busy.interval == draft.interval
+
+    missed = replace(draft, summary=f"✗ {managed.summary}", apply_title_prefix=False)
+    [missed_event] = Calendar.from_ical(build_event_ics(missed, "Task · ")).walk("VEVENT")
+    assert missed_event["SUMMARY"] == "✗ Task · Plan, then write"
 
 
 def test_parse_managed_missing_metadata_duration_and_start():

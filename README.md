@@ -96,12 +96,18 @@ calendar block.
 | Add a task in Todoist | It is scheduled within seconds with [webhooks](#instant-updates-via-todoist-webhooks), otherwise within one interval. |
 | Set a duration in Todoist, or add `(45m)` to the title | That duration is used. |
 | Write `rest 30m` (or `left 1h`, `noch 45 min`, `[rest 1,5 Std]`) in the title or description | Only that much is still planned, minus blocks you work from now on. Remove it to go back to the full estimate. |
-| Miss a block (it ends and you don't tick off the task) | The task is rescheduled. Half of the missed time counts as done, up to half of the estimate (`missed_block_credit`). |
+| Miss a block (it ends and you don't tick off the task) | The task is rescheduled and the past block is labeled `✗ ` by default. Half of the missed time counts as done, up to half of the estimate (`missed_block_credit`). |
 | Add the label `no-autoschedule` | The task is never scheduled, and its planned blocks are removed. |
 | Complete or delete the task | Its future blocks disappear. Past blocks stay as history. |
 | Drag a block in Calendar | The block is locked at the new time. |
 | Delete a block in Calendar | Default: the task is rescheduled on another day (`deleted_event_policy`). |
 | Create your own event in the *Todoist Schedule* calendar | It is treated as busy time. |
+
+If a task is still open when `missed_grace_minutes` expires, the scheduler keeps the missed
+block in Calendar by default, prefixes its title with `missed_block_marker`, and adds a note
+to its description. Completing the task later leaves that marker in the history.
+Set `missed_block_marker: ""` to keep missed blocks as they were, or set
+`keep_past_blocks: false` to delete missed events as they are settled.
 
 ### Which calendar events block time
 
@@ -451,6 +457,8 @@ The most important settings:
 | `scheduling.min/max_block_minutes`, `allow_splitting` | 15 / 120 / true | Tasks longer than `max_block_minutes` are split into even parts (135 min with a 120 max → 70 + 65). |
 | `scheduling.split_penalty_minutes` | 120 | How much free time a task may skip to get one whole block instead of a fragment now and the rest later. `0` fills every gap. |
 | `scheduling.horizon_days` | 14 | How far ahead to plan. |
+| `scheduling.keep_past_blocks` | `true` | Keep missed events and past events from recurring tasks whose due dates have advanced. |
+| `scheduling.missed_block_marker` | `"✗ "` | Title prefix for retained missed events. Use `""` to leave their titles and descriptions as they were. |
 | `scheduling.missed_grace_minutes` | 60 | After a block ends, how long you have to tick off the task before it is rescheduled. |
 | `scheduling.missed_block_credit`, `max_missed_credit_fraction` | 0.5, 0.5 | Share of a missed block counted as done, and the cap as a share of the estimate. `0` = reschedule the full duration. |
 | `scheduling.due_date_mode` | `soft_deadline` | `soft_deadline`, `start_date`, `target_date` or `ignore`. See [Due date vs. deadline](#due-date-vs-deadline). |

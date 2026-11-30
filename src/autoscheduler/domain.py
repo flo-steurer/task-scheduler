@@ -109,6 +109,8 @@ class ManagedEvent:
     task_id: str | None  # from X-AUTOSCHEDULER-TASK-ID
     chunk_index: int = 0  # from X-AUTOSCHEDULER-CHUNK
     content_hash: str | None = None  # from X-AUTOSCHEDULER-HASH
+    description: str = ""
+    url: str = ""
 
 
 @dataclass(slots=True)
@@ -118,12 +120,13 @@ class EventDraft:
     uid: str
     task_id: str
     chunk_index: int
-    chunk_count: int
+    chunk_count: int | None  # unknown when updating a historical event
     summary: str
     description: str
     url: str
     interval: Interval
     content_hash: str
+    apply_title_prefix: bool = True
 
 
 # --------------------------------------------------------------------------------------

@@ -51,6 +51,12 @@ def task_hash(task: TodoistTask, ignore_labels: set[str] | None = None) -> str:
     return hashlib.sha256(raw).hexdigest()[:16]
 
 
+def event_content_hash(summary: str, description: str, url: str, timezone: str) -> str:
+    # The timezone is included so changing it refreshes existing calendar blocks in place.
+    raw = f"{summary}\x00{description}\x00{url}\x00{timezone}"
+    return hashlib.sha256(raw.encode()).hexdigest()[:16]
+
+
 @dataclass(slots=True)
 class Eligibility:
     eligible: bool
@@ -225,10 +231,6 @@ def make_draft(
         due_date_slip=due_date_slip,
         mark_late_blocks=mark_late_blocks,
     )
-    # Changing the event timezone refreshes existing calendar blocks in place.
-    digest = hashlib.sha256(
-        f"{summary}\x00{description}\x00{task.url}\x00{timezone}".encode()
-    ).hexdigest()[:16]
     return EventDraft(
         uid=uid,
         task_id=task.id,
@@ -238,5 +240,5 @@ def make_draft(
         description=description,
         url=task.url,
         interval=interval,
-        content_hash=digest,
+        content_hash=event_content_hash(summary, description, task.url, timezone),
     )

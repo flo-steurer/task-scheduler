@@ -233,6 +233,7 @@ class SchedulingConfig(_Model):
     manual_move_policy: ManualMovePolicy = ManualMovePolicy.LOCK
     deleted_event_policy: DeletedEventPolicy = DeletedEventPolicy.SKIP_DAY
     keep_past_blocks: bool = True  # leave past/missed blocks in the calendar as history
+    missed_block_marker: str = "✗ "  # title prefix for kept missed blocks
     # A block that ended less than this long ago still counts as "work done" while the user
     # catches up on ticking off the task; only afterwards is it treated as missed.
     missed_block_credit: float = Field(0.5, ge=0, le=1)

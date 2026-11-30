@@ -14,6 +14,7 @@ from autoscheduler.calendar import build_event_ics, parse_managed_events
 from autoscheduler.config import DueDateMode, Settings
 from autoscheduler.db import Database
 from autoscheduler.domain import BlockStatus, Interval, TodoistTask
+from autoscheduler.ports import ConflictError, GatewayError
 from autoscheduler.reconcile import Reconciler
 
 from .fakes import FakeCalendar, FakeTodoist
@@ -186,13 +187,116 @@ def test_missed_block_is_rescheduled_and_kept_as_history(env):
     rec.run_cycle()
     (ev,) = cal.by_task("A")
     clock.now = ev.interval.end + timedelta(hours=1)
+    # Preserve the already-written title and notes when the task has since changed.
+    description = ev.description + "\nA note added in Calendar."
+    cal.events[ev.href] = replace(ev, description=description)
+    todoist.put(replace(todoist.tasks["A"], content="Renamed task"))
 
     report = rec.run_cycle()
     assert report.missed == ["A"]
-    events = cal.by_task("A")
-    assert len(events) == 2  # old one kept as history, new one in the future
-    assert events[0].uid == ev.uid
-    assert events[1].interval.start >= clock.now
+    assert report.counts() == {"missed": 1, "create": 1}
+    missed, upcoming = cal.by_task("A")
+    assert missed.uid == ev.uid
+    assert missed.interval == ev.interval
+    assert missed.summary == f"✗ {ev.summary}"
+    assert missed.description == f"{description}\n\nMissed – the task was still open after this block."
+    assert upcoming.interval.start >= clock.now
+    assert upcoming.summary == "Renamed task"
+
+    block = db.block_by_uid(ev.uid)
+    assert block.status == BlockStatus.MISSED
+    assert block.written_interval == missed.interval
+    assert block.etag == missed.etag != ev.etag
+    assert block.content_hash == missed.content_hash != ev.content_hash
+
+    following = rec.run_cycle()
+    assert following.locked == []
+    assert following.user_deleted == []
+    assert all(action.uid != missed.uid for action in following.actions)
+    todoist.complete("A")
+    rec.run_cycle()
+    assert cal.by_task("A") == [missed]
+    assert cal.ops.count(("update", missed.uid)) == 1
+
+
+@pytest.mark.parametrize(
+    ("keep_past_blocks", "marker", "action_kind"),
+    [(True, "", None), (False, "✗ ", "delete"), (True, "Missed: ", "missed")],
+)
+def test_missed_block_history_settings(env, keep_past_blocks, marker, action_kind):
+    settings, db, todoist, cal, clock, rec = env
+    settings.scheduling.keep_past_blocks = keep_past_blocks
+    settings.scheduling.missed_block_marker = marker
+    todoist.put(task("A", 30))
+    rec.run_cycle()
+    (ev,) = cal.by_task("A")
+    clock.now = ev.interval.end + timedelta(hours=1)
+
+    report = rec.run_cycle()
+    assert report.missed == ["A"]
+    assert [action.kind for action in report.actions if action.uid == ev.uid] == (
+        [action_kind] if action_kind else []
+    )
+    if keep_past_blocks:
+        past_event = cal.events[ev.href]
+        assert past_event.summary == marker + ev.summary
+        if not marker:
+            assert past_event == ev
+    else:
+        assert ev.href not in cal.events
+
+
+def test_dry_run_previews_miss_without_consuming_calendar_update(env):
+    settings, db, todoist, cal, clock, rec = env
+    todoist.put(task("A", 60))
+    rec.run_cycle()
+    (ev,) = cal.by_task("A")
+    clock.now = ev.interval.end + timedelta(hours=1)
+
+    preview = rec.run_cycle(dry_run=True)
+    assert preview.missed == ["A"]
+    assert preview.counts() == {"missed": 1, "create": 1}
+    assert cal.by_task("A") == [ev]
+    assert cal.ops == [("create", ev.uid)]
+    assert db.block_by_uid(ev.uid).status == BlockStatus.PLANNED
+    assert db.feedback("missed") == []
+
+    live = rec.run_cycle()
+    assert live.counts() == preview.counts()
+    assert live.plan == preview.plan
+    assert cal.events[ev.href].summary == f"✗ {ev.summary}"
+
+
+@pytest.mark.parametrize(
+    ("error", "warning"),
+    [(ConflictError("ETag mismatch"), "event changed concurrently"),
+     (GatewayError("test failure"), "test failure")],
+)
+def test_missed_marker_update_failure_is_warned_and_attempted_once(env, monkeypatch, error, warning):
+    settings, db, todoist, cal, clock, rec = env
+    todoist.put(task("A", 30))
+    rec.run_cycle()
+    (ev,) = cal.by_task("A")
+    clock.now = ev.interval.end + timedelta(hours=1)
+    attempts = []
+    update_event = cal.update_event
+
+    def failed_update(href, draft, etag):
+        if href == ev.href:
+            attempts.append((href, etag))
+            raise error
+        return update_event(href, draft, etag)
+
+    monkeypatch.setattr(cal, "update_event", failed_update)
+    report = rec.run_cycle()
+    assert report.missed == ["A"]
+    assert report.counts() == {"create": 1}
+    assert report.errors == []
+    assert any(warning in message for message in report.warnings)
+    assert cal.events[ev.href] == ev
+    assert db.block_by_uid(ev.uid).status == BlockStatus.MISSED
+    assert rec.run_cycle().warnings == []
+    assert attempts == [(ev.href, ev.etag)]
 
 
 def test_title_change_refreshes_event_text(env):
@@ -338,7 +442,23 @@ def test_recently_ended_block_is_not_missed_within_grace(env):
     todoist.complete("A")
     report = rec.run_cycle()
     assert report.completed == ["A"]
-    assert len(cal.by_task("A")) == 1  # kept as history
+    assert cal.by_task("A") == [ev]
+
+
+def test_completed_block_past_grace_is_done_without_marker(env):
+    settings, db, todoist, cal, clock, rec = env
+    todoist.put(task("A", 30))
+    rec.run_cycle()
+    (ev,) = cal.by_task("A")
+    clock.now = ev.interval.end + timedelta(hours=1)
+    todoist.complete("A")
+
+    report = rec.run_cycle()
+    assert report.completed == ["A"]
+    assert report.missed == []
+    assert report.actions == []
+    assert cal.by_task("A") == [ev]
+    assert db.block_by_uid(ev.uid).status == BlockStatus.DONE
 
 
 def test_completed_recurring_occurrence_moves_block_to_next_occurrence(env):
@@ -355,6 +475,21 @@ def test_completed_recurring_occurrence_moves_block_to_next_occurrence(env):
     (moved,) = cal.by_task("weekly")
     assert moved.uid == ev.uid
     assert moved.interval.start.astimezone(VIE).date() == date(2026, 12, 7)
+
+
+def test_ended_recurring_block_is_done_when_due_date_advances(env):
+    settings, db, todoist, cal, clock, rec = env
+    recurring = todoist.put(task("A", 30, due_date=date(2026, 11, 30), due_is_recurring=True))
+    rec.run_cycle()
+    (ev,) = cal.by_task("A")
+    clock.now = ev.interval.end + timedelta(hours=1)
+    todoist.put(replace(recurring, due_date=date(2026, 12, 7)))
+
+    report = rec.run_cycle()
+    assert report.missed == []
+    assert report.counts() == {"create": 1}
+    assert cal.events[ev.href] == ev
+    assert db.block_by_uid(ev.uid).status == BlockStatus.DONE
 
 
 def test_reserved_blocks_are_not_recycled_for_other_chunks(env):

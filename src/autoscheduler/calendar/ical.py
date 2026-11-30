@@ -20,6 +20,8 @@ def build_event_ics(
     calendar = Calendar()
     calendar.add("PRODID", PRODID)
     calendar.add("VERSION", "2.0")
+    if not draft.apply_title_prefix:
+        title_prefix = ""
 
     start = draft.interval.start.astimezone(tz or UTC)
     end = draft.interval.end.astimezone(tz or UTC)
@@ -84,6 +86,8 @@ def parse_managed_events(
                 task_id=str(task_id) if task_id is not None else None,
                 chunk_index=chunk_index,
                 content_hash=str(content_hash) if content_hash is not None else None,
+                description=str(event.get("DESCRIPTION", "")),
+                url=str(event.get("URL", "")),
             )
         )
     return events

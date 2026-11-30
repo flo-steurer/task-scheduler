@@ -109,6 +109,8 @@ class FakeCalendar:
             task_id=draft.task_id,
             chunk_index=draft.chunk_index,
             content_hash=draft.content_hash,
+            description=draft.description,
+            url=draft.url,
         )
         self.events[href] = ev
         self.drafts[href] = draft

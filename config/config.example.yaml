@@ -81,6 +81,7 @@ scheduling:
   manual_move_policy: lock      # lock | ignore
   deleted_event_policy: skip_day  # reschedule | skip_day | unschedule
   keep_past_blocks: true
+  missed_block_marker: "✗ "  # title prefix for kept missed blocks ("" leaves the event as it was)
   missed_grace_minutes: 60     # ended blocks count as done this long before being 'missed'
   missed_block_credit: 0.5     # share of a missed block assumed done (0 = reschedule everything)
   max_missed_credit_fraction: 0.5   # cap for that credit, as a share of the estimate

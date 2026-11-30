@@ -25,6 +25,7 @@ from .domain import (
     ACTIVE_BLOCK_STATUSES,
     BlockStatus,
     BusyEvent,
+    EventDraft,
     ExistingBlock,
     Interval,
     ManagedEvent,
@@ -47,6 +48,7 @@ from .ports import (
 from .tasks import (
     build_plannable,
     check_eligibility,
+    event_content_hash,
     local_midnight,
     make_draft,
     remaining_hint,
@@ -58,6 +60,7 @@ log = logging.getLogger(__name__)
 # Blocks this long before a completion count as work on the task (spill-over sessions).
 OBSERVATION_WINDOW = timedelta(hours=72)
 MISSED_CREDIT_WINDOW = timedelta(days=14)
+MISSED_BLOCK_NOTE = "Missed – the task was still open after this block."
 
 KV_SYNC_TOKEN = "todoist.sync_token"
 KV_LAST_FULL_SYNC = "todoist.last_full_sync"
@@ -75,7 +78,7 @@ def new_uid(task_id: str) -> str:
 
 @dataclass
 class Action:
-    kind: str  # create | move | refresh | delete
+    kind: str  # create | move | refresh | delete | missed
     task_id: str
     title: str
     start: datetime | None = None
@@ -168,8 +171,8 @@ class Reconciler:
 
         horizon_end = self._horizon_end(now)
         window = Interval(now - timedelta(days=self.settings.sync.lookback_days), horizon_end)
-        extra_busy = self._inspect_managed_calendar(window, now, report, dry)
-        self._settle_blocks(now, report, dry)
+        extra_busy, managed = self._inspect_managed_calendar(window, now, report, dry)
+        preview_misses = self._settle_blocks(now, managed, report, dry)
 
         sched = self.settings.scheduling
         # From local midnight: the start of the day is harmless for planning and keeps the
@@ -181,7 +184,7 @@ class Reconciler:
         )
         events = self.list_busy_events(busy_window, report)
         busy = self._busy_intervals(events, extra_busy)
-        plannables, estimates = self._plannable_tasks(now, report, events)
+        plannables, estimates = self._plannable_tasks(now, report, events, preview_misses)
         fixed, existing = self._block_inputs(now, horizon_end)
 
         result = engine.plan(
@@ -254,9 +257,8 @@ class Reconciler:
     # ------------------------------------------------------------------ step 2
     def _inspect_managed_calendar(
         self, window: Interval, now: datetime, report: CycleReport, dry: bool
-    ) -> list[Interval]:
-        """Detect adopted, moved and deleted blocks. Returns foreign events in the target
-        calendar (events without our task id), which are treated as busy time."""
+    ) -> tuple[list[Interval], dict[str, ManagedEvent]]:
+        """Reconcile known blocks and return foreign busy intervals and observed events."""
         events = self.calendar.list_managed_events(window)
         by_uid: dict[str, ManagedEvent] = {e.uid: e for e in events}
         foreign = [e.interval for e in events if not e.task_id]
@@ -298,6 +300,7 @@ class Reconciler:
             if ev is None:
                 self._handle_user_deleted(block, now, report)
                 continue
+            by_uid[block.uid] = ev
             updates: dict = {"etag": ev.etag, "href": ev.href}
             if not _same(ev.interval, block.written_interval):
                 updates.update(start=ev.interval.start, end=ev.interval.end)
@@ -320,7 +323,7 @@ class Reconciler:
                     # Accept the new time as ours; the scheduler may move it again.
                     updates.update(written_start=ev.interval.start, written_end=ev.interval.end)
             self.db.update_block(block.id, **updates)
-        return foreign
+        return foreign, by_uid
 
     def _handle_user_deleted(self, block: BlockRow, now: datetime, report: CycleReport) -> None:
         self.db.update_block(block.id, status=BlockStatus.USER_DELETED)
@@ -347,10 +350,14 @@ class Reconciler:
             self.db.set_task_state(task.id, suspended_hash=self._task_hash(task))
 
     # ------------------------------------------------------------------ step 3
-    def _settle_blocks(self, now: datetime, report: CycleReport, dry: bool) -> None:
+    def _settle_blocks(
+        self, now: datetime, managed: dict[str, ManagedEvent], report: CycleReport, dry: bool
+    ) -> dict[str, list[BlockRow]]:
         """Handle blocks of closed tasks and blocks that already ended."""
         completed_tasks: set[str] = set()
-        grace = timedelta(minutes=self.settings.scheduling.missed_grace_minutes)
+        preview_misses: dict[str, list[BlockRow]] = defaultdict(list)
+        sched = self.settings.scheduling
+        grace = timedelta(minutes=sched.missed_grace_minutes)
         for block in self.db.active_blocks():
             task = self.db.get_task(block.task_id)
             closed = task is None or not task.is_open
@@ -380,17 +387,76 @@ class Reconciler:
                     )
                 else:
                     report.missed.append(task.id)
-                    self.db.add_feedback(
-                        FeedbackKind.MISSED,
-                        task.id,
-                        block.id,
-                        start=block.start.isoformat(),
-                        end=block.end.isoformat(),
-                        **self._feedback_context(task.id),
-                    )
-                self.db.update_block(block.id, status=status)
-                if not self.settings.scheduling.keep_past_blocks and not dry:
+                    if dry:
+                        # Use the miss in this preview's plan without consuming the live transition.
+                        preview_misses[task.id].append(block)
+                    else:
+                        self.db.add_feedback(
+                            FeedbackKind.MISSED,
+                            task.id,
+                            block.id,
+                            start=block.start.isoformat(),
+                            end=block.end.isoformat(),
+                            **self._feedback_context(task.id),
+                        )
+                if not dry or status == BlockStatus.DONE:
+                    self.db.update_block(block.id, status=status)
+                if sched.keep_past_blocks:
+                    event = managed.get(block.uid)
+                    if status == BlockStatus.MISSED and sched.missed_block_marker and event:
+                        self._mark_missed(block, event, task, report, dry)
+                elif not dry:
                     self._delete_event(block, report, reason="past block", status=status)
+        return preview_misses
+
+    def _mark_missed(
+        self, block: BlockRow, event: ManagedEvent, task: TodoistTask, report: CycleReport, dry: bool
+    ) -> None:
+        if MISSED_BLOCK_NOTE in event.description.splitlines():
+            return  # An already marked event may have been adopted after a database reset.
+        summary = self.settings.scheduling.missed_block_marker + event.summary
+        if not dry:
+            description = MISSED_BLOCK_NOTE
+            if event.description:
+                description = f"{event.description}\n\n{description}"
+            url = event.url or task.url
+            draft = EventDraft(
+                uid=block.uid,
+                task_id=task.id,
+                chunk_index=event.chunk_index,
+                chunk_count=None,
+                summary=summary,
+                description=description,
+                url=url,
+                interval=event.interval,
+                content_hash=event_content_hash(summary, description, url, self.settings.timezone),
+                apply_title_prefix=False,
+            )
+            # This block is already MISSED. A failed write leaves the history as-is.
+            try:
+                updated = self.calendar.update_event(event.href, draft, event.etag)
+            except ConflictError:
+                report.warnings.append(
+                    f"could not mark block {block.uid} missed: event changed concurrently"
+                )
+                return
+            except GatewayError as exc:
+                report.warnings.append(f"could not mark block {block.uid} missed: {exc}")
+                return
+            self.db.update_block(
+                block.id,
+                href=updated.href,
+                etag=updated.etag,
+                start=updated.interval.start,
+                end=updated.interval.end,
+                written_start=draft.interval.start,
+                written_end=draft.interval.end,
+                chunk_index=draft.chunk_index,
+                content_hash=draft.content_hash,
+            )
+        report.actions.append(
+            Action("missed", task.id, summary, event.interval.start, event.interval.end, block.uid)
+        )
 
     def _feedback_context(self, task_id: str) -> dict:
         """Context and planned estimate stored with feedback rows for learning."""
@@ -499,7 +565,11 @@ class Reconciler:
         return task_hash(task, ignore_labels={self.settings.todoist.scheduled_label})
 
     def _plannable_tasks(
-        self, now: datetime, report: CycleReport, events: list[BusyEvent] | None = None
+        self,
+        now: datetime,
+        report: CycleReport,
+        events: list[BusyEvent],
+        preview_misses: dict[str, list[BlockRow]],
     ) -> tuple[list[PlannableTask], dict[str, Estimate]]:
         projects = self.db.project_names()
         self._projects = projects
@@ -508,7 +578,10 @@ class Reconciler:
         today = now.astimezone(self.tz).date()
         committed: dict[str, int] = defaultdict(int)
         frozen = self._frozen_until(now)
+        preview_missed_ids = {block.id for blocks in preview_misses.values() for block in blocks}
         for block in self.db.active_blocks():
+            if block.id in preview_missed_ids:
+                continue
             # Locked, ongoing and just-ended (within grace period) blocks cover work time.
             if block.status == BlockStatus.LOCKED or block.start <= frozen:
                 committed[block.task_id] += block.interval.minutes
@@ -567,7 +640,8 @@ class Reconciler:
                 )
             )
             remaining = self._remaining_minutes(
-                task, estimate.minutes, committed[task.id], reported, reported_at, now
+                task, estimate.minutes, committed[task.id], reported, reported_at, now,
+                preview_misses.get(task.id, []),
             )
             if remaining <= 0:
                 continue
@@ -594,6 +668,7 @@ class Reconciler:
         reported: int | None,
         reported_at: datetime | None,
         now: datetime,
+        preview_misses: list[BlockRow],
     ) -> int:
         sched = self.settings.scheduling
         credit_start = now - MISSED_CREDIT_WINDOW
@@ -601,6 +676,7 @@ class Reconciler:
             credit_start = max(credit_start, local_midnight(task.due_date, self.tz))
         if reported_at is not None:
             credit_start = max(credit_start, reported_at)
+            preview_missed_ids = {block.id for block in preview_misses}
             committed = sum(
                 block.interval.minutes
                 for block in self.db.blocks(
@@ -608,17 +684,19 @@ class Reconciler:
                     statuses=(*ACTIVE_BLOCK_STATUSES, BlockStatus.DONE),
                     start_at=reported_at,
                 )
-                if block.start <= self._frozen_until(now) or block.status == BlockStatus.LOCKED
+                if block.id not in preview_missed_ids
+                and (block.start <= self._frozen_until(now) or block.status == BlockStatus.LOCKED)
             )
 
         missed_minutes = 0
         if sched.missed_block_credit and sched.max_missed_credit_fraction:
+            missed = self.db.blocks(
+                task_id=task.id, statuses=(BlockStatus.MISSED,), start_at=credit_start
+            )
             missed_minutes = sum(
                 block.interval.minutes
-                for block in self.db.blocks(
-                    task_id=task.id, statuses=(BlockStatus.MISSED,), start_at=credit_start
-                )
-                if block.start < now
+                for block in [*missed, *preview_misses]
+                if credit_start <= block.start < now
             )
         credit = min(
             missed_minutes * sched.missed_block_credit,
