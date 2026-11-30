@@ -440,7 +440,7 @@ The most important settings:
 | `scheduling.breaks` | 12:00–13:00 | Recurring breaks, optionally limited to certain days. |
 | `scheduling.buffer_before/after_events_minutes` | 5 | Free time kept around appointments. |
 | `scheduling.daily_capacity_minutes` | 360 | Maximum task time per day (`weekday_capacity_minutes` overrides it per day). |
-| `scheduling.min/max_block_minutes`, `allow_splitting` | 15 / 120 / true | Chunking of long tasks. |
+| `scheduling.min/max_block_minutes`, `allow_splitting` | 15 / 120 / true | Tasks longer than `max_block_minutes` are split into even parts (135 min with a 120 max → 70 + 65). |
 | `scheduling.split_penalty_minutes` | 120 | How much free time a task may skip to get one whole block instead of a fragment now and the rest later. `0` fills every gap. |
 | `scheduling.horizon_days` | 14 | How far ahead to plan. |
 | `scheduling.missed_grace_minutes` | 60 | After a block ends, how long you have to tick off the task before it is rescheduled. |

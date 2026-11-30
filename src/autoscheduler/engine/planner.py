@@ -103,7 +103,10 @@ def _block_size(remaining: int, limit: int, splittable: bool, cfg: SchedulingCon
         return remaining
 
     step = cfg.granularity_minutes
-    largest = min(limit, cfg.max_block_minutes, remaining - cfg.min_block_minutes)
+    # Even parts instead of full blocks plus a small rest (135 min → 70 + 65, not 120 + 15).
+    parts = -(-remaining // cfg.max_block_minutes)
+    even = -(-remaining // (parts * step)) * step
+    largest = min(limit, cfg.max_block_minutes, even, remaining - cfg.min_block_minutes)
     size = largest - largest % step
     if size < cfg.min_block_minutes:
         return 0

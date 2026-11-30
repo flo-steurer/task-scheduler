@@ -131,7 +131,8 @@ def test_fixed_blocks_enforce_gap_and_use_elapsed_minutes_across_dst() -> None:
 
 @pytest.mark.parametrize(
     ("duration", "min_block", "max_block", "expected"),
-    [(200, 30, 90, [90, 80, 30]), (105, 35, 40, [35, 35, 35]), (101, 30, 90, [70, 31])],
+    # Long tasks are split into even parts, not full blocks plus a small rest.
+    [(200, 30, 90, [70, 65, 65]), (105, 35, 40, [35, 35, 35]), (101, 30, 90, [55, 46])],
 )
 def test_splitting_preserves_minimum_and_total_duration(
     duration: int, min_block: int, max_block: int, expected: list[int]
@@ -357,8 +358,8 @@ def test_deadline_repair_releases_own_reuse_if_it_fragments_available_time() -> 
     saved = ExistingBlock(1, "a", 0, daytime("08:15", "08:45"), locked=False)
     result = plan([task], [], [saved], cfg, VIENNA, NOW, horizon_end=MONDAY_END)
     assert result.placements == [
-        Placement("a", 0, daytime("08:00", "09:00")),
-        Placement("a", 1, daytime("09:00", "09:30")),
+        Placement("a", 0, daytime("08:00", "08:45")),
+        Placement("a", 1, daytime("08:45", "09:30")),
     ]
     assert not result.deadline_misses
 

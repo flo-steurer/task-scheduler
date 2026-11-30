@@ -93,3 +93,12 @@ def test_unsplittable_tasks_are_unaffected() -> None:
     task = PlannableTask("a", "Task", 60)
     result = plan([task], GAP, [], config(allow_splitting=False), VIENNA, NOW)
     assert blocks(result) == [(local(2, "10:00"), local(2, "11:00"))]
+
+
+def test_long_task_is_split_evenly_not_into_a_full_block_and_a_small_rest() -> None:
+    cfg = config(max_block_minutes=120, granularity_minutes=5, gap_between_tasks_minutes=5)
+    result = plan([PlannableTask("a", "Task", 135)], [], [], cfg, VIENNA, NOW)
+    assert [end - start for start, end in blocks(result)] == [
+        local(2, "10:10") - local(2, "09:00"),  # 70 min
+        local(2, "10:05") - local(2, "09:00"),  # 65 min
+    ]
