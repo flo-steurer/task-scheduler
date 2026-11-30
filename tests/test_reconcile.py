@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import hashlib
+from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta
 from zoneinfo import ZoneInfo
 
 import pytest
 
+from autoscheduler.calendar import build_event_ics, parse_managed_events
 from autoscheduler.config import DueDateMode, Settings
 from autoscheduler.db import Database
 from autoscheduler.domain import BlockStatus, Interval, TodoistTask
@@ -79,6 +82,33 @@ def test_schedules_into_free_slot_and_is_idempotent(env):
     assert report2.actions == []
     assert len(cal.events) == 1
     assert todoist.label_calls == []  # Todoist is never modified (deadline/due untouched)
+
+
+def test_legacy_utc_block_refreshes_once_without_detecting_a_manual_move(env):
+    settings, db, todoist, cal, _, rec = env
+    todoist.put(task("A"))
+    rec.run_cycle()
+    [block] = db.active_blocks()
+    draft = cal.drafts[block.href]
+    legacy_hash = hashlib.sha256(
+        f"{draft.summary}\x00{draft.description}\x00{draft.url}".encode()
+    ).hexdigest()[:16]
+    legacy_ics = build_event_ics(replace(draft, content_hash=legacy_hash))
+    [legacy_event] = parse_managed_events(legacy_ics, block.href, block.etag, settings.tz)
+    cal.events[block.href] = legacy_event
+    db.update_block(block.id, content_hash=legacy_hash)
+
+    refreshed = rec.run_cycle()
+
+    assert refreshed.counts() == {"refresh": 1}
+    assert refreshed.locked == []
+    event = cal.events[block.href]
+    local_ics = build_event_ics(cal.drafts[block.href], tz=settings.tz)
+    [local_event] = parse_managed_events(local_ics, block.href, event.etag, settings.tz)
+    cal.events[block.href] = local_event
+    assert local_event.interval == block.written_interval
+    assert rec.run_cycle().actions == []
+    assert db.feedback("manual_move") == []
 
 
 def test_new_appointment_moves_block_instead_of_duplicating(env):

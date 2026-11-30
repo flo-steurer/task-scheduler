@@ -46,7 +46,8 @@ Each cycle (default: every 5 minutes):
    task goes into the earliest slot that respects working hours, breaks, capacity and gaps. Long
    tasks are split into chunks. Existing blocks that are still valid are kept. If keeping a
    block would make a more important task miss its deadline, the block is moved.
-5. **Apply the diff** to the calendar: create, move, refresh text, or delete.
+5. **Apply the diff** to the calendar: create, move, refresh, or delete. Blocks use the configured
+   `timezone`. Existing future blocks written in UTC are refreshed in place to use that time zone.
 
 ### Due date vs. deadline
 

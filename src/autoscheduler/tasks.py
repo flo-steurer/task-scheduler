@@ -196,6 +196,7 @@ def make_draft(
     uid: str,
     task: TodoistTask,
     interval: Interval,
+    timezone: str,
     chunk_index: int,
     chunk_count: int,
     project_name: str | None,
@@ -214,7 +215,10 @@ def make_draft(
         remaining_note=remaining_note,
         link_note=link_note,
     )
-    digest = hashlib.sha256(f"{summary}\x00{description}\x00{task.url}".encode()).hexdigest()[:16]
+    # Changing the event timezone refreshes existing calendar blocks in place.
+    digest = hashlib.sha256(
+        f"{summary}\x00{description}\x00{task.url}\x00{timezone}".encode()
+    ).hexdigest()[:16]
     return EventDraft(
         uid=uid,
         task_id=task.id,

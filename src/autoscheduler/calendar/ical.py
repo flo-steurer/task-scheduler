@@ -4,7 +4,7 @@ from datetime import UTC, date, datetime, time, timedelta
 from zoneinfo import ZoneInfo
 
 import recurring_ical_events
-from icalendar import Calendar, Event
+from icalendar import Calendar, Event, Timezone
 
 from ..domain import BusyEvent, EventDraft, Interval, ManagedEvent
 
@@ -14,16 +14,24 @@ X_HASH = "X-AUTOSCHEDULER-HASH"
 PRODID = "-//autoscheduler//EN"
 
 
-def build_event_ics(draft: EventDraft, title_prefix: str = "") -> str:
+def build_event_ics(
+    draft: EventDraft, title_prefix: str = "", *, tz: ZoneInfo | None = None
+) -> str:
     calendar = Calendar()
     calendar.add("PRODID", PRODID)
     calendar.add("VERSION", "2.0")
 
+    start = draft.interval.start.astimezone(tz or UTC)
+    end = draft.interval.end.astimezone(tz or UTC)
+    # A TZID time in the repeated hour represents the first occurrence in iCalendar.
+    if start.fold or end.fold:
+        start, end = start.astimezone(UTC), end.astimezone(UTC)
+
     event = Event()
     event.add("UID", draft.uid)
     event.add("DTSTAMP", datetime.now(UTC))
-    event.add("DTSTART", draft.interval.start.astimezone(UTC))
-    event.add("DTEND", draft.interval.end.astimezone(UTC))
+    event.add("DTSTART", start)
+    event.add("DTEND", end)
     event.add("SUMMARY", title_prefix + draft.summary)
     event.add("DESCRIPTION", draft.description)
     event.add("URL", draft.url)
@@ -33,6 +41,10 @@ def build_event_ics(draft: EventDraft, title_prefix: str = "") -> str:
     event.add(X_CHUNK, str(draft.chunk_index))
     event.add(X_HASH, draft.content_hash)
     calendar.add_component(event)
+    calendar.add_missing_timezones(
+        first_date=min(Timezone.DEFAULT_FIRST_DATE, start.date()),
+        last_date=max(Timezone.DEFAULT_LAST_DATE, end.date()),
+    )
     return calendar.to_ical().decode("utf-8")
 
 

@@ -216,7 +216,7 @@ def response(status, *, headers=None, raw=""):
 def test_native_caldav_creates_conditionally_and_gets_missing_put_etag(native_calendar, draft, monkeypatch):
     gateway, client = native_calendar
     put = Mock(return_value=response(201))
-    get = Mock(return_value=response(200, headers={"Etag": '"created"'}, raw=build_event_ics(draft, "Task · ")))
+    get = Mock(side_effect=lambda _: response(200, headers={"Etag": '"created"'}, raw=put.call_args.args[1]))
     monkeypatch.setattr(client, "put", put)
     monkeypatch.setattr(client, "request", get)
 
@@ -225,10 +225,12 @@ def test_native_caldav_creates_conditionally_and_gets_missing_put_etag(native_ca
     put.assert_called_once()
     url, body, headers = put.call_args.args
     assert headers["if-none-match"] == "*"
-    assert "DTEND:" in body
+    assert "DTEND;TZID=Europe/Vienna:20260401T110000" in body
+    assert "BEGIN:VTIMEZONE" in body
     assert created.href == url
     assert created.etag == '"created"'
     assert created.summary == "Task · Write proposal"
+    assert created.interval == draft.interval
     get.assert_called_once_with(url)
 
 
@@ -248,9 +250,12 @@ def test_native_caldav_update_sends_if_match_to_the_stored_href(native_calendar,
         assert updated.href == HREF
         assert updated.etag == '"new"'
         assert updated.summary == "Task · Write proposal"
+        assert updated.interval == draft.interval
 
     put.assert_called_once()
-    url, _, headers = put.call_args.args
+    url, body, headers = put.call_args.args
     assert url == HREF
     assert headers["if-match"] == '"old"'
+    assert b"DTSTART;TZID=Europe/Vienna:20260401T100000" in body
+    assert b"BEGIN:VTIMEZONE" in body
     get.assert_called_once_with(HREF)

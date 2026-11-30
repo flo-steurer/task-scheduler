@@ -1,7 +1,8 @@
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 from textwrap import dedent
 from zoneinfo import ZoneInfo
 
+import pytest
 from icalendar import Calendar
 
 from autoscheduler.calendar import (
@@ -26,8 +27,19 @@ def calendar(body: str) -> str:
     return "BEGIN:VCALENDAR\nVERSION:2.0\n" + dedent(body).strip() + "\nEND:VCALENDAR\n"
 
 
-def test_build_and_parse_managed_event_round_trip():
-    start = datetime(2026, 4, 1, 11, tzinfo=VIENNA)
+@pytest.mark.parametrize(
+    ("tz", "utc_start", "utc_end", "encoded_start", "encoded_end", "tzid"),
+    [
+        (None, "2026-04-01T09:00", "2026-04-01T10:00", "20260401T090000Z", "20260401T100000Z", None),
+        (VIENNA, "2026-07-01T09:00", "2026-07-01T10:00", "20260701T110000", "20260701T120000", "Europe/Vienna"),
+        (VIENNA, "2026-01-01T09:00", "2026-01-01T10:00", "20260101T100000", "20260101T110000", "Europe/Vienna"),
+        (VIENNA, "2026-10-25T00:45", "2026-10-25T01:15", "20261025T004500Z", "20261025T011500Z", None),
+    ],
+    ids=["utc-fallback", "summer", "winter", "ambiguous-end"],
+)
+def test_build_and_parse_managed_event_round_trip(
+    tz, utc_start, utc_end, encoded_start, encoded_end, tzid
+):
     draft = EventDraft(
         uid="block@autoscheduler",
         task_id="task-42",
@@ -36,18 +48,24 @@ def test_build_and_parse_managed_event_round_trip():
         summary="Plan, then write",
         description="Checklist:\n— write\n— edit",
         url="https://app.todoist.com/app/task/task-42",
-        interval=Interval(start, start + timedelta(hours=1)),
+        interval=Interval(utc(utc_start), utc(utc_end)),
         content_hash="hash",
     )
 
-    ics = build_event_ics(draft, "Task · ")
+    ics = build_event_ics(draft, "Task · ", tz=tz)
     parsed = Calendar.from_ical(ics)
     [event] = parsed.walk("VEVENT")
     assert parsed["PRODID"] == PRODID
     assert event["DTSTAMP"].dt.tzinfo is not None
     assert event["DTSTAMP"].to_ical().endswith(b"Z")
-    assert "DTSTART:20260401T090000Z\r\n" in ics
-    assert "DTEND:20260401T100000Z\r\n" in ics
+    zones = parsed.walk("VTIMEZONE")
+    assert [str(zone["TZID"]) for zone in zones] == ([tzid] if tzid else [])
+    if zones:
+        embedded_tz = zones[0].to_tz(lookup_tzid=False)
+        assert draft.interval.start.astimezone(embedded_tz).utcoffset() == event["DTSTART"].dt.utcoffset()
+    tzid_param = f";TZID={tzid}" if tzid else ""
+    assert f"DTSTART{tzid_param}:{encoded_start}\r\n" in ics
+    assert f"DTEND{tzid_param}:{encoded_end}\r\n" in ics
     assert event["DESCRIPTION"] == draft.description
     assert str(event["URL"]) == draft.url
     assert event["CATEGORIES"].cats == ["Autoscheduler"]
@@ -57,16 +75,19 @@ def test_build_and_parse_managed_event_round_trip():
     assert event[X_HASH] == "hash"
     assert not parsed.walk("VALARM")
 
-    [managed] = parse_managed_events(ics, "/block.ics", '"5"', VIENNA)
+    [managed] = parse_managed_events(ics, "/block.ics", '"5"', ZoneInfo("UTC"))
     assert managed.uid == draft.uid
     assert managed.href == "/block.ics"
     assert managed.etag == '"5"'
-    assert managed.interval == Interval(utc("2026-04-01T09:00"), utc("2026-04-01T10:00"))
+    assert managed.interval == draft.interval
     assert managed.interval.start.tzinfo is UTC
     assert managed.summary == "Task · Plan, then write"
     assert managed.task_id == "task-42"
     assert managed.chunk_index == 2
     assert managed.content_hash == "hash"
+
+    [busy] = parse_busy_events(ics, "Work", draft.interval, ZoneInfo("UTC"))
+    assert busy.interval == draft.interval
 
 
 def test_parse_managed_missing_metadata_duration_and_start():

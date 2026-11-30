@@ -192,7 +192,7 @@ class CalDAVGateway:
     def create_event(self, draft: EventDraft) -> ManagedEvent:
         target = self._target_calendar()
         with _operation("Create managed event"):
-            data = build_event_ics(draft, self._cfg.event_title_prefix)
+            data = build_event_ics(draft, self._cfg.event_title_prefix, tz=self._tz)
             # The iCloud profile permits this to use If-None-Match without a UID search.
             obj = target.add_event(data, no_overwrite=True)
             return self._written_event(target, obj, draft.uid)
@@ -205,7 +205,7 @@ class CalDAVGateway:
             # Moves by the user are still detected on the next cycle via the event times.
             if etag and not etag.startswith("W/") and obj.etag != etag:
                 raise ConflictError("Managed event changed on the server (ETag mismatch)")
-            data = build_event_ics(draft, self._cfg.event_title_prefix).encode("utf-8")
+            data = build_event_ics(draft, self._cfg.event_title_prefix, tz=self._tz).encode("utf-8")
             # Preserve the exact resource URL, and use the cached ETag for If-Match.
             obj = obj.save(raw_data=data, precondition="etag")
             return self._written_event(target, obj, draft.uid)

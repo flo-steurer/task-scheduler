@@ -722,6 +722,7 @@ class Reconciler:
             uid=uid,
             task=task,
             interval=interval,
+            timezone=self.settings.timezone,
             chunk_index=index,
             chunk_count=count,
             project_name=projects.get(task.project_id or ""),
