@@ -71,7 +71,11 @@ scheduling:
   label_durations: { quick: 15, call: 30, deep-work: 120 }
   granularity_minutes: 15
   lead_time_minutes: 15
-  due_date_mode: soft_deadline  # soft_deadline | start_date | ignore
+  # soft_deadline = as early as possible, due date only adds urgency
+  # start_date    = not before the due date
+  # target_date   = on the due date; earlier if that day is full, later only if nothing else fits
+  # ignore        = due date is not used
+  due_date_mode: soft_deadline
   respect_due_times: true       # due with a time → block at exactly that time
   manual_move_policy: lock      # lock | ignore
   deleted_event_policy: skip_day  # reschedule | skip_day | unschedule

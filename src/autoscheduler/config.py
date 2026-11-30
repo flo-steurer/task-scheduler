@@ -81,6 +81,8 @@ class DueDateMode(StrEnum):
 
     SOFT_DEADLINE = "soft_deadline"  # finish by the due date if possible (urgency signal)
     START_DATE = "start_date"  # do not schedule before the due date ("do date")
+    # Plan on the due date; earlier if that day is full, later only if nothing earlier fits.
+    TARGET_DATE = "target_date"
     IGNORE = "ignore"  # due date is not used for scheduling
 
 

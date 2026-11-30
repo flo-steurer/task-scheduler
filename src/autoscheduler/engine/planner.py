@@ -8,12 +8,12 @@ from __future__ import annotations
 
 from collections import defaultdict
 from collections.abc import Iterator, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date, datetime, timedelta
 from math import fsum
 from zoneinfo import ZoneInfo
 
-from ..config import WEEKDAYS, SchedulingConfig
+from ..config import WEEKDAYS, DueDateMode, SchedulingConfig
 from ..domain import ExistingBlock, Interval, Placement, PlannableTask, PlanResult, UnscheduledTask
 from .availability import _midnight, _subtract, _utc, _utc_interval, free_intervals
 from .scoring import score_task
@@ -72,6 +72,7 @@ class _RankedTask:
     deadline_end: datetime | None
     today: date
     latest_end: datetime | None = None
+    target_day: date | None = None  # ``target_date`` mode: the day the task should be done
 
 
 def _fits_split(remaining: int, cfg: SchedulingConfig) -> bool:
@@ -137,7 +138,11 @@ def _block_at(
 
 
 def _earliest_block(
-    ranked: _RankedTask, remaining: int, splittable: bool, schedule: _Schedule
+    ranked: _RankedTask,
+    remaining: int,
+    splittable: bool,
+    schedule: _Schedule,
+    min_minutes: int = 0,
 ) -> Interval | None:
     for free in schedule.free:
         if ranked.latest_end is not None and free.start >= ranked.latest_end:
@@ -150,7 +155,7 @@ def _earliest_block(
         if start >= free.end:
             continue
         block = _block_at(start, free.end, ranked, remaining, splittable, schedule)
-        if block is not None:
+        if block is not None and block.minutes >= min_minutes:
             return block
     return None
 
@@ -215,17 +220,22 @@ def _preference_cost(
     return delay - schedule.cfg.preference_strength_minutes * fsum(weighted) / block.minutes
 
 
-def _next_block(
-    ranked: _RankedTask, remaining: int, splittable: bool, schedule: _Schedule
+def _best_block(
+    ranked: _RankedTask,
+    remaining: int,
+    splittable: bool,
+    schedule: _Schedule,
+    min_minutes: int = 0,
 ) -> Interval | None:
     """The earliest block, unless a later one is worth the wait.
 
     A later block wins when its cost is lower. Cost = free working minutes skipped to reach it
     (+60 per extra day), minus the hour-preference bonus, plus ``split_penalty_minutes`` when
     the block is only part of what the task could use in one go (i.e. it splits the task).
+    Blocks shorter than ``min_minutes`` are not considered.
     """
     cfg = schedule.cfg
-    earliest = _earliest_block(ranked, remaining, splittable, schedule)
+    earliest = _earliest_block(ranked, remaining, splittable, schedule, min_minutes)
     if earliest is None or ranked.task.fixed_start is not None:
         return earliest
     preferences = ranked.task.hour_preference if cfg.preference_strength_minutes else None
@@ -243,10 +253,52 @@ def _next_block(
     for candidate, delay in _preference_candidates(ranked, earliest, remaining, splittable, schedule):
         if preferences is None and delay >= best_cost:
             break  # without preferences, cost only grows from here
+        if candidate.minutes < min_minutes:
+            continue
         candidate_cost = cost(candidate, delay)
         if candidate_cost < best_cost:
             best, best_cost = candidate, candidate_cost
     return best
+
+
+def _target_windows(ranked: _RankedTask, tz: ZoneInfo) -> Iterator[_RankedTask]:
+    """``ranked`` limited to its target day, then to each earlier day (latest first), then to
+    everything after the target day."""
+    target = ranked.target_day
+    assert target is not None
+    days: list[tuple[date, date | None]] = [(target, target + _DAY)]
+    day = target - _DAY
+    while day >= ranked.today:
+        days.append((day, day + _DAY))
+        day -= _DAY
+    days.append((target + _DAY, None))
+    for first, stop in days:
+        earliest = max(ranked.earliest, _midnight(first, tz))
+        ends = [end for end in (ranked.latest_end, stop and _midnight(stop, tz)) if end]
+        latest = min(ends, default=None)
+        if latest is None or earliest < latest:
+            yield replace(ranked, earliest=earliest, latest_end=latest)
+
+
+def _next_block(
+    ranked: _RankedTask, remaining: int, splittable: bool, schedule: _Schedule
+) -> Interval | None:
+    """The next block for ``ranked`` (see ``_best_block``).
+
+    With a target day (``due_date_mode: target_date``) the target day is tried first, then
+    earlier days (closest first), then later days – first for a block that does not split the
+    task, then for any block.
+    """
+    if ranked.target_day is None or ranked.task.fixed_start is not None:
+        return _best_block(ranked, remaining, splittable, schedule)
+    windows = list(_target_windows(ranked, schedule.tz))
+    full = _block_size(remaining, remaining, splittable, schedule.cfg)
+    for min_minutes in (full, 0):
+        for window in windows:
+            block = _best_block(window, remaining, splittable, schedule, min_minutes)
+            if block is not None:
+                return block
+    return None
 
 
 def _reuse_blocks(
@@ -280,6 +332,9 @@ def _reuse_blocks(
             or interval.duration > schedule.capacity(day)
             or (ranked.deadline_end is not None and interval.end > ranked.deadline_end)
             or (ranked.latest_end is not None and interval.end > ranked.latest_end)
+            # Off the target day (e.g. moved earlier while that day was full): plan it afresh,
+            # so it returns to the target day once there is room.
+            or (ranked.target_day is not None and day != ranked.target_day)
             or not any(free.start <= interval.start and interval.end <= free.end for free in schedule.free)
         ):
             continue
@@ -288,6 +343,21 @@ def _reuse_blocks(
         remaining -= size
         if remaining == 0:
             break
+
+
+def _target_day(
+    task: PlannableTask, cfg: SchedulingConfig, tz: ZoneInfo, today: date
+) -> date | None:
+    """``target_date`` mode: the due date, or an earlier deadline or linked event; overdue
+    tasks target today."""
+    if cfg.due_date_mode is not DueDateMode.TARGET_DATE or task.due_date is None:
+        return None
+    days = [task.due_date]
+    if task.deadline is not None:
+        days.append(task.deadline)
+    if task.latest_end is not None:
+        days.append(_utc(task.latest_end).astimezone(tz).date())
+    return max(today, min(days))
 
 
 def _deadline_end(task: PlannableTask, tz: ZoneInfo) -> datetime | None:
@@ -421,6 +491,7 @@ def plan(
                 _deadline_end(task, tz),
                 today,
                 _utc(task.latest_end) if task.latest_end else None,
+                _target_day(task, cfg, tz, today),
             )
             for task in tasks
             if task.duration_minutes > 0
@@ -438,9 +509,12 @@ def plan(
     appointments = list(map(_utc_interval, busy))
     normal = []
     pinned: dict[str, list[Placement]] = {}
+    last_day = (end - _MINUTE).astimezone(tz).date()
     for entry in ranked:
         task = entry.task
         fixed_start = _utc(task.fixed_start) if task.fixed_start is not None else None
+        if entry.target_day is not None and entry.target_day > last_day:
+            continue  # planned once its target day is within the horizon
         if fixed_start is None or fixed_start < now:
             normal.append(entry)
             continue
@@ -467,6 +541,11 @@ def plan(
     placements = _plan_with_repair(normal, _Schedule(cfg, tz, free, used), reusable) | pinned
     for entry in ranked:
         task = entry.task
+        if task.task_id not in placements:
+            result.unscheduled.append(
+                UnscheduledTask(task.task_id, "Due after the planning horizon.", 0)
+            )
+            continue
         chunks = placements[task.task_id]
         for index, chunk in enumerate(sorted(chunks, key=lambda p: p.interval.start)):
             chunk.chunk_index = index

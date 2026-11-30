@@ -59,6 +59,12 @@ Todoist has two separate fields, and the scheduler treats them differently:
   * `soft_deadline` (default): an urgency signal. Tasks due today or overdue come first.
   * `start_date`: the task is not scheduled before its due date (a "do date"). Once that date
     has arrived, overdue tasks come before tasks due today, which come before later ones.
+  * `target_date`: the task is planned **on** its due date. If that day is full, it moves to
+    the closest earlier day with room; it moves past the due date only when nothing earlier
+    fits. A whole block on an earlier day is preferred over splitting the task on the due
+    date. Once the due date has room again (e.g. something else got done or moved), a block
+    that had to move earlier goes back to the due date. An earlier deadline, or an event the
+    task has to be done before, becomes the target day instead. Overdue tasks target today.
   * `ignore`: the due date is not used.
 * A due date **with a time** (e.g. "Thu 15:30") is placed exactly at that time when
   `respect_due_times: true`.
@@ -439,7 +445,7 @@ The most important settings:
 | `scheduling.horizon_days` | 14 | How far ahead to plan. |
 | `scheduling.missed_grace_minutes` | 60 | After a block ends, how long you have to tick off the task before it is rescheduled. |
 | `scheduling.missed_block_credit`, `max_missed_credit_fraction` | 0.5, 0.5 | Share of a missed block counted as done, and the cap as a share of the estimate. `0` = reschedule the full duration. |
-| `scheduling.due_date_mode` | `soft_deadline` | See [Due date vs. deadline](#due-date-vs-deadline). |
+| `scheduling.due_date_mode` | `soft_deadline` | `soft_deadline`, `start_date`, `target_date` or `ignore`. See [Due date vs. deadline](#due-date-vs-deadline). |
 | `scheduling.manual_move_policy` | `lock` | `lock` = dragged blocks stay put. `ignore` = they may be moved again. |
 | `scheduling.deleted_event_policy` | `skip_day` | `reschedule`, `skip_day`, or `unschedule` (until the task changes). |
 | `calendar.busy_calendars` | all | Which calendars block time. `ignore_calendars` excludes some. |
