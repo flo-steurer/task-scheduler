@@ -455,7 +455,7 @@ The most important settings:
 | `scheduling.buffer_before/after_events_minutes` | 5 | Free time kept around appointments. |
 | `scheduling.daily_capacity_minutes` | 360 | Maximum task time per day (`weekday_capacity_minutes` overrides it per day). |
 | `scheduling.min/max_block_minutes`, `allow_splitting` | 15 / 120 / true | Tasks longer than `max_block_minutes` are split into even parts (135 min with a 120 max → 70 + 65). |
-| `scheduling.split_penalty_minutes` | 120 | How much free time a task may skip to get one whole block instead of a fragment now and the rest later. `0` fills every gap. |
+| `scheduling.split_penalty_minutes` | 120 | How much free time a task may skip to get one whole block instead of a fragment now and the rest later. Counted for every extra piece a split leads to, so squeezing a task into several small gaps costs more than one split. Raise it (e.g. 180) to keep focus work in one block more often; `0` fills every gap. |
 | `scheduling.horizon_days` | 14 | How far ahead to plan. |
 | `scheduling.keep_past_blocks` | `true` | Keep missed events and past events from recurring tasks whose due dates have advanced. |
 | `scheduling.missed_block_marker` | `"✗ "` | Title prefix for retained missed events. Use `""` to leave their titles and descriptions as they were. |

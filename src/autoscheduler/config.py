@@ -246,7 +246,8 @@ class SchedulingConfig(_Model):
     preference_strength_minutes: int = Field(180, ge=0)
     preference_max_shift_days: int = Field(1, ge=0, le=7)
     # How many minutes of free working time a task may skip to get one block instead of being
-    # split into pieces (e.g. a 15-minute fragment now plus the rest later). 0 = fill gaps greedily.
+    # split into pieces (e.g. a 15-minute fragment now plus the rest later). Charged for every extra
+    # piece a split leads to. 0 = fill gaps greedily.
     split_penalty_minutes: int = Field(120, ge=0)
     priority_weights: dict[int, float] = Field(
         default_factory=lambda: {4: 40.0, 3: 25.0, 2: 10.0, 1: 0.0}

@@ -223,6 +223,42 @@ def _preference_cost(
     return delay - schedule.cfg.preference_strength_minutes * fsum(weighted) / block.minutes
 
 
+def _piece_count(remaining: int, cfg: SchedulingConfig) -> int:
+    """How many blocks the task needs with unlimited room (more than one above max size)."""
+    pieces = 0
+    while remaining > 0 and (size := _block_size(remaining, remaining, True, cfg)):
+        remaining -= size
+        pieces += 1
+    return pieces + (remaining > 0)
+
+
+def _pieces_after(
+    ranked: _RankedTask, after: datetime, remaining: int, schedule: _Schedule
+) -> int:
+    """How many blocks it takes to fit ``remaining`` minutes into the free time after ``after``
+    when filling every gap in turn (what a split leads to). Minutes that do not fit count as
+    one more piece."""
+    tz, cfg = schedule.tz, schedule.cfg
+    gap = cfg.gap_between_tasks_minutes * _MINUTE
+    pieces = 0
+    for free in schedule.free:
+        if remaining <= 0:
+            break
+        if free.end <= after:
+            continue
+        start = _round_up(max(free.start, after), tz, cfg.granularity_minutes)
+        while remaining > 0 and start < free.end:
+            block = _block_at(start, free.end, ranked, remaining, True, schedule)
+            if block is None:
+                break
+            pieces += 1
+            remaining -= block.minutes
+            start = _round_up(block.end + gap, tz, cfg.granularity_minutes)
+        if ranked.latest_end is not None and free.end >= ranked.latest_end:
+            break
+    return pieces + (remaining > 0)
+
+
 def _best_block(
     ranked: _RankedTask,
     remaining: int,
@@ -233,8 +269,9 @@ def _best_block(
     """The earliest block, unless a later one is worth the wait.
 
     A later block wins when its cost is lower. Cost = free working minutes skipped to reach it
-    (+60 per extra day), minus the hour-preference bonus, plus ``split_penalty_minutes`` when
-    the block is only part of what the task could use in one go (i.e. it splits the task).
+    (+60 per extra day), minus the hour-preference bonus, plus ``split_penalty_minutes`` for
+    every extra piece when the block is only part of what the task could use in one go: a
+    short block leads to more pieces when the rest has to be squeezed into small gaps too.
     Blocks shorter than ``min_minutes`` are not considered.
     """
     cfg = schedule.cfg
@@ -247,10 +284,18 @@ def _best_block(
     full = _block_size(remaining, remaining, splittable, cfg) if penalty else 0
     if preferences is None and earliest.minutes >= full:
         return earliest
+    needed = _piece_count(remaining, cfg) if penalty else 0
+    gap = cfg.gap_between_tasks_minutes * _MINUTE
 
-    def cost(block: Interval, delay: float) -> float:
+    def cost(block: Interval, delay: float, best_cost: float = float("inf")) -> float:
         value = _preference_cost(block, delay, preferences, schedule) if preferences else delay
-        return value + (penalty if block.minutes < full else 0)
+        if block.minutes >= full:
+            return value
+        value += penalty
+        if value >= best_cost:
+            return value  # loses anyway; skip the look-ahead
+        pieces = 1 + _pieces_after(ranked, block.end + gap, remaining - block.minutes, schedule)
+        return value + penalty * max(0, pieces - needed - 1)
 
     best, best_cost = earliest, cost(earliest, 0)
     for candidate, delay in _preference_candidates(ranked, earliest, remaining, splittable, schedule):
@@ -258,7 +303,7 @@ def _best_block(
             break  # without preferences, cost only grows from here
         if candidate.minutes < min_minutes:
             continue
-        candidate_cost = cost(candidate, delay)
+        candidate_cost = cost(candidate, delay, best_cost)
         if candidate_cost < best_cost:
             best, best_cost = candidate, candidate_cost
     return best

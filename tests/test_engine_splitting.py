@@ -62,12 +62,17 @@ def test_zero_penalty_fills_gaps_greedily() -> None:
 
 def test_splits_when_the_wait_would_skip_too_much_free_time() -> None:
     # The wait is measured in free working time skipped (meetings do not count):
-    # 09:00–09:15 and 10:00–10:30 are too short; the first whole hour starts at 11:00.
+    # 09:00–09:15 and 10:00–10:30 are too short; the first whole hour starts at 11:00, 45 free
+    # minutes later. Splitting would give three pieces (15 + 30 + 15), i.e. two extra ones.
     events = [busy(2, "09:15", "10:00"), busy(2, "10:30", "11:00")]
     task = PlannableTask("a", "Task", 60)
-    result = plan([task], events, [], config(split_penalty_minutes=30), VIENNA, NOW)
-    assert blocks(result)[0] == (local(2, "09:00"), local(2, "09:15"))
-    result = plan([task], events, [], config(split_penalty_minutes=60), VIENNA, NOW)
+    result = plan([task], events, [], config(split_penalty_minutes=20), VIENNA, NOW)
+    # Splitting is worth it, but into two halves rather than three pieces.
+    assert blocks(result) == [
+        (local(2, "10:00"), local(2, "10:30")),
+        (local(2, "11:00"), local(2, "11:30")),
+    ]
+    result = plan([task], events, [], config(split_penalty_minutes=50), VIENNA, NOW)
     assert blocks(result) == [(local(2, "11:00"), local(2, "12:00"))]
 
 
@@ -102,3 +107,13 @@ def test_long_task_is_split_evenly_not_into_a_full_block_and_a_small_rest() -> N
         local(2, "10:10") - local(2, "09:00"),  # 70 min
         local(2, "10:05") - local(2, "09:00"),  # 65 min
     ]
+
+
+def test_split_penalty_counts_every_extra_piece() -> None:
+    # Gaps of 15 + 30 + 15 minutes before a free afternoon: filling them would cut the hour into
+    # three pieces. That is two splits, so waiting (60 free minutes) beats 2 × 35 – charging
+    # the penalty only once (35) would have split it.
+    events = [busy(2, "09:15", "10:00"), busy(2, "10:30", "11:00"), busy(2, "11:15", "13:00")]
+    task = PlannableTask("a", "Task", 60)
+    result = plan([task], events, [], config(split_penalty_minutes=35), VIENNA, NOW)
+    assert blocks(result) == [(local(2, "13:00"), local(2, "14:00"))]
