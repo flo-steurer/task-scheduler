@@ -44,8 +44,9 @@ Each cycle (default: every 5 minutes):
 4. **Plan.** Fixed-time tasks come first (a due date *with a time* means "do it then"). Then tasks
    are ordered by score: priority weight + hard-deadline urgency + soft due-date urgency. Each
    task goes into the earliest slot that respects working hours, breaks, capacity and gaps. Long
-   tasks are split into chunks. Existing blocks that are still valid are kept. If keeping a
-   block would make a more important task miss its deadline, the block is moved.
+   tasks are split into chunks. When it is a task's turn, its existing blocks are kept if they
+   are still valid and still free. More important tasks are planned first, so an old block of
+   a less important task never takes their room. It moves instead.
 5. **Apply the diff** to the calendar: create, move, refresh, or delete. Blocks use the configured
    `timezone`. Existing future blocks written in UTC are refreshed in place to use that time zone.
 

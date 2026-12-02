@@ -426,21 +426,16 @@ def _missed_deadline(ranked: _RankedTask, placements: Sequence[Placement]) -> bo
 
 def _plan_tasks(
     tasks: Sequence[_RankedTask],
-    initial: _Schedule,
+    schedule: _Schedule,
     existing: dict[str, list[ExistingBlock]],
-    reuse_disabled: set[str],
-) -> tuple[dict[str, list[Placement]], set[str]]:
-    schedule = _Schedule(initial.cfg, initial.tz, initial.free, initial.used.copy())
-    placements: dict[str, list[Placement]] = {entry.task.task_id: [] for entry in tasks}
-    for entry in tasks:
-        task_id = entry.task.task_id
-        if task_id in existing and task_id not in reuse_disabled:
-            _reuse_blocks(entry, existing[task_id], schedule, placements[task_id])
-
-    misses = set()
+) -> dict[str, list[Placement]]:
+    """Plan in score order. Each task first keeps its own still-valid blocks, then places the
+    rest, so a lower-ranked task's old block never takes room from a higher-ranked task."""
+    placements: dict[str, list[Placement]] = {}
     for entry in tasks:
         task = entry.task
-        chunks = placements[task.task_id]
+        chunks = placements[task.task_id] = []
+        _reuse_blocks(entry, existing.get(task.task_id, []), schedule, chunks)
         remaining = task.duration_minutes - sum(chunk.interval.minutes for chunk in chunks)
         splittable = schedule.cfg.allow_splitting and task.splittable
         while remaining > 0:
@@ -450,55 +445,6 @@ def _plan_tasks(
             schedule.reserve(block)
             chunks.append(Placement(task.task_id, 0, block))
             remaining -= block.minutes
-        if _missed_deadline(entry, chunks):
-            misses.add(task.task_id)
-    return placements, misses
-
-
-def _plan_with_repair(
-    tasks: Sequence[_RankedTask],
-    initial: _Schedule,
-    existing: dict[str, list[ExistingBlock]],
-) -> dict[str, list[Placement]]:
-    scores = {entry.task.task_id: entry.score for entry in tasks}
-    disabled: set[str] = set()
-    placements, misses = _plan_tasks(tasks, initial, existing, disabled)
-    while misses:
-        reused = {
-            task_id
-            for task_id, chunks in placements.items()
-            if any(chunk.reused_block_id is not None for chunk in chunks)
-        }
-        if not reused:
-            break
-        earlier_successes: set[str] = set()
-        for task_id, score in scores.items():
-            if task_id not in misses:
-                earlier_successes.add(task_id)
-                continue
-            own = {task_id} & reused
-            lower = {other for other in existing.keys() - disabled if scores.get(other, score) < score}
-            options = [option for option in (own, lower, lower | own) if option & reused]
-            tried: set[frozenset[str]] = set()
-            for option in options:
-                key = frozenset(option)
-                if key in tried:
-                    continue
-                tried.add(key)
-                candidate_disabled = disabled | option
-                candidate, candidate_misses = _plan_tasks(
-                    tasks, initial, existing, candidate_disabled
-                )
-                if task_id not in candidate_misses and earlier_successes.isdisjoint(candidate_misses):
-                    disabled = candidate_disabled
-                    placements, misses = candidate, candidate_misses
-                    break
-            else:
-                continue
-            # An accepted repair disables at least one active reuse. Recheck in score order.
-            break
-        else:
-            break
     return placements
 
 
@@ -586,7 +532,7 @@ def plan(
     for interval in occupied:
         _count_minutes(used, interval, tz)
     free = free_intervals(Interval(start, end), appointments, cfg, tz, fixed=occupied) if start < end else []
-    placements = _plan_with_repair(normal, _Schedule(cfg, tz, free, used), reusable) | pinned
+    placements = _plan_tasks(normal, _Schedule(cfg, tz, free, used), reusable) | pinned
     for entry in ranked:
         task = entry.task
         if task.task_id not in placements:

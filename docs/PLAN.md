@@ -121,9 +121,9 @@ Package layout (`src/autoscheduler`):
 * Placement: tasks with `fixed_start` first (if in window and not overlapping busy), then by
   score: earliest feasible slot ≥ max(now + lead, earliest_start), respecting daily capacity,
   gap between tasks, `blocked_dates`, granularity, min/max block size and splitting.
-  Stable re-planning: an existing unlocked block of the task is reused if it is still valid
-  and the task does not lose its deadline by keeping it; if a high-priority task would miss its
-  deadline, lower-scored reusable blocks may be displaced.
+  Stable re-planning: at its turn in score order, a task reuses its existing unlocked blocks
+  that are still valid and still free, then places the rest. Higher-scored tasks are planned
+  first, so lower-scored reusable blocks give way to them.
 * Output: `PlanResult(placements, unscheduled(reason), warnings, deadline_misses)`.
 
 ## Future AI extension points (`ai/`, `estimation/`)

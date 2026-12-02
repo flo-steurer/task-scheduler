@@ -331,7 +331,21 @@ def test_reuse_cannot_exceed_daily_capacity_or_run_past_the_deadline() -> None:
     assert not result.deadline_misses
 
 
-def test_deadline_repair_releases_low_scored_reuse_only_if_it_helps() -> None:
+def test_low_scored_reuse_does_not_split_a_higher_scored_task() -> None:
+    # The low task's old block sits in the middle of the only stretch that fits the high task
+    # whole. Keeping it would cut the high task into pieces, so the low block moves instead.
+    cfg = config(working_hours={"mon": "09:00-11:00", "tue": "09:00-11:00"})
+    tasks = [PlannableTask("low", "Low", 30), PlannableTask("high", "High", 60, priority=4)]
+    saved = ExistingBlock(1, "low", 0, daytime("08:30", "09:00"), locked=False)
+    busy = [daytime("09:30", "10:00")]
+    result = plan(tasks, busy, [saved], cfg, VIENNA, NOW)
+    assert result.placements == [
+        Placement("high", 0, daytime("08:00", "09:00")),
+        Placement("low", 0, daytime("09:00", "09:30")),
+    ]
+
+
+def test_low_scored_reuse_moves_only_when_a_higher_scored_task_needs_the_room() -> None:
     cfg = config(working_hours={"mon": "09:00-10:00", "tue": "09:00-11:00"})
     tasks = [
         PlannableTask("low", "Low", 50),
@@ -352,7 +366,7 @@ def test_deadline_repair_releases_low_scored_reuse_only_if_it_helps() -> None:
     assert impossible.deadline_misses == {"high": MONDAY}
 
 
-def test_deadline_repair_releases_own_reuse_if_it_fragments_available_time() -> None:
+def test_own_reuse_is_replanned_if_it_fragments_available_time() -> None:
     cfg = config(working_hours={"mon": "09:00-10:30"}, min_block_minutes=30, max_block_minutes=60)
     task = PlannableTask("a", "Task", 90, deadline=MONDAY)
     saved = ExistingBlock(1, "a", 0, daytime("08:15", "08:45"), locked=False)
